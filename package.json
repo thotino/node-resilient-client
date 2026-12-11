@@ -10,9 +10,6 @@
         "test": "vitest run",
         "prepare": "npm run build"
     },
-    "dependencies": {
-        "winston": "~3.19.0"
-    },
     "devDependencies": {
         "@eslint/js": "^10.0.1",
         "@types/node": "^26.6.5",

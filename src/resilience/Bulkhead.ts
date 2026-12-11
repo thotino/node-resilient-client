@@ -10,7 +10,8 @@ import {
     BulkheadTimeoutError,
     ResilienceError,
 } from "./errors/ResilienceError";
-import { logger } from "./logger";
+import { noopLogger } from "./logger";
+import type { Logger } from "./logger";
 import type { BulkheadOptions } from "./types";
 
 interface BulkheadMetrics {
@@ -49,7 +50,9 @@ export class Bulkhead {
         failed: 0,
     };
     #metricsInterval: NodeJS.Timeout | null = null;
-    constructor(config: Partial<BulkheadOptions>) {
+    readonly #logger: Logger;
+    constructor(config: Partial<BulkheadOptions>, logger: Logger = noopLogger) {
+        this.#logger = logger;
         const resolvedOptions = { ...DEFAULT_BULKHEAD_OPTIONS, ...config };
         this.#name = resolvedOptions.name;
         if (
@@ -144,7 +147,7 @@ export class Bulkhead {
     async connect() {
         if (this.#metricsInterval == null) {
             this.#metricsInterval = setInterval(() => {
-                logger.debug("[BulkHead]:: Metrics", this.getMetrics());
+                this.#logger.debug("[BulkHead]:: Metrics", this.getMetrics());
             }, 10_000);
         }
     }
@@ -194,11 +197,15 @@ export class Bulkhead {
 
 export class BulkheadRegistry {
     #bulheads: Map<string, Bulkhead> = new Map();
+    readonly #logger: Logger;
+    constructor(logger: Logger = noopLogger) {
+        this.#logger = logger;
+    }
     async register(config: BulkheadOptions) {
         if (this.#bulheads.has(config.name)) {
             throw new Error("ERR_BULKHEAD_ALREADY_REGISTERED");
         }
-        const bulkhead = new Bulkhead(config);
+        const bulkhead = new Bulkhead(config, this.#logger);
         await bulkhead.connect();
         this.#bulheads.set(config.name, bulkhead);
         return bulkhead;

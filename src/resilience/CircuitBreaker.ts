@@ -9,7 +9,8 @@ import {
     CircuitBreakerOpenError,
     ResilienceError,
 } from "./errors/ResilienceError";
-import { logger } from "./logger";
+import { noopLogger } from "./logger";
+import type { Logger } from "./logger";
 import { raceWithSignal } from "./signals";
 import type { CircuitBreakerOptions } from "./types";
 
@@ -40,11 +41,14 @@ export class CircuitBreaker {
     #halfOpenAttemps = 0;
     #stateInterval: NodeJS.Timeout | null = null;
     readonly #classifier: ErrorClassifier;
+    readonly #logger: Logger;
     constructor(
         options: Partial<CircuitBreakerOptions>,
         classifier: ErrorClassifier = ErrorClassifier.DEFAULT,
+        logger: Logger = noopLogger,
     ) {
         this.#classifier = classifier;
+        this.#logger = logger;
         const resolvedOptions = {
             ...DEFAULT_CIRCUIT_BREAKER_OPTIONS,
             ...options,
@@ -63,7 +67,10 @@ export class CircuitBreaker {
     async connect() {
         if (this.#stateInterval == null) {
             this.#stateInterval = setInterval(() => {
-                logger.debug("[CircuitBreaker]:: Metrics", this.getState());
+                this.#logger.debug(
+                    "[CircuitBreaker]:: Metrics",
+                    this.getState(),
+                );
             }, 10_000);
         }
     }
@@ -105,7 +112,7 @@ export class CircuitBreaker {
             this.#settle(isProbe, CallOutcomes.SUCCESS);
             return result;
         } catch (err) {
-            logger.error("[CircuitBreaker]", { error: err });
+            this.#logger.error("[CircuitBreaker]", { error: err });
             const normalizedError = this.#classifier.toResilienceError(err);
             this.#settle(
                 isProbe,
@@ -144,7 +151,7 @@ export class CircuitBreaker {
 
     #transitionTo(next: CircuitBreakerStates) {
         if (this.#state === next) return;
-        logger.debug(`[CircuitBreaker]: ${this.#state} -> ${next}`);
+        this.#logger.debug(`[CircuitBreaker]: ${this.#state} -> ${next}`);
         this.#state = next;
         switch (next) {
             case CircuitBreakerStates.HALF_OPEN:

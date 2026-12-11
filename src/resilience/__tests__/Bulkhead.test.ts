@@ -278,3 +278,29 @@ describe("Bulkhead", () => {
         expect(bulkhead.getMetrics().availablePermits).toBe(10);
     });
 });
+
+describe("Bulkhead logging", () => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("emits periodic metrics through the injected logger", async () => {
+        vi.useFakeTimers();
+        const logger = {
+            debug: vi.fn(),
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+        };
+        const bulkhead = new Bulkhead({ name: "payments" }, logger);
+        await bulkhead.connect();
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await bulkhead.close();
+
+        expect(logger.debug).toHaveBeenCalledWith(
+            "[BulkHead]:: Metrics",
+            expect.objectContaining({ name: "payments" }),
+        );
+    });
+});

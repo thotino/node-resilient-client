@@ -84,6 +84,9 @@ Décider d'ajouter une politique de stale-while-revalidate.
 ## Bulkhead
 * Le délai d'un essai/d'une tentative par le Retry inclut l'attente du permis par le bulkhead. Le timeout de tentative couvre l'acquisition du permis. C'est la raison pour laquelle jepropage le signal combiné (tentative + global) au bulkhead.
 
+## Journalisation
+La bibliothèque ne dépend d'aucune solution de logging. L'utilisateur injecte son logger via `ResilienceClientConfig.logger` (interface `Logger` : `debug`, `info`, `warn`, `error` avec la signature `(message, meta)`, compatible winston et `console`). Sans logger injecté, un Null Object interne (`noopLogger`, non exporté) rend la bibliothèque silencieuse : une bibliothèque ne doit pas écrire sur la sortie standard sans qu'on le lui demande.
+
 ## Callback qui ignore son signal
 Le timeout ne doit pas dépendre de la bonne volonté de la callback. Le Retry et le circuit breaker font une course (`raceWithSignal`, dans `signals.ts`) entre la callback et son signal : à l'échéance, ils rejettent avec `signal.reason`, quelle que soit l'erreur que la callback produira ensuite.
 

@@ -236,6 +236,49 @@ Limites : si la callback renvoie `response.json()` sans vérifier
 `response.ok`, le statut est perdu avant d’atteindre le client. Une erreur que
 le classifieur ne reconnaît pas n’est ni rejouée ni comptée comme panne.
 
+### Journalisation
+
+Le client n’écrit aucun log par défaut. Pour suivre son activité, injectez
+votre propre logger via l’option `logger`. Il doit respecter l’interface
+`Logger` (exportée comme type) :
+
+```ts
+interface Logger {
+  debug(message: string, meta?: Record<string, unknown>): void;
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+```
+
+Un logger winston ou `console` convient tel quel :
+
+```ts
+const client = new LogicalOperationResilientClient({
+  retryOptions: {},
+  circuitBreakerOptions: {},
+  bulkheadOptions: {},
+  logger: console, // ou winston.createLogger({ ... })
+});
+```
+
+pino attend les métadonnées en premier argument ; un adaptateur suffit :
+
+```ts
+const logger: Logger = {
+  debug: (message, meta) => pinoLogger.debug(meta ?? {}, message),
+  info: (message, meta) => pinoLogger.info(meta ?? {}, message),
+  warn: (message, meta) => pinoLogger.warn(meta ?? {}, message),
+  error: (message, meta) => pinoLogger.error(meta ?? {}, message),
+};
+```
+
+Messages émis : transitions du circuit breaker (`debug`), erreurs observées par
+le circuit breaker (`error`, avec l’erreur d’origine dans `meta.error`) et,
+après `connect()`, métriques du client toutes les 10 secondes (`debug`).
+`CircuitBreaker`, `Bulkhead` et `BulkheadRegistry` acceptent aussi un logger
+en dernier argument de leur constructeur.
+
 ### Développement
 
 ```sh
@@ -472,6 +515,49 @@ async ({ signal }) => {
 Limits: if the callback returns `response.json()` without checking
 `response.ok`, the status is lost before reaching the client. An error the
 classifier does not recognize is neither retried nor counted as a failure.
+
+### Logging
+
+The client writes no logs by default. To observe it, inject your own logger
+through the `logger` option. It must match the `Logger` interface (exported as
+a type):
+
+```ts
+interface Logger {
+  debug(message: string, meta?: Record<string, unknown>): void;
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+```
+
+A winston logger or `console` works as is:
+
+```ts
+const client = new LogicalOperationResilientClient({
+  retryOptions: {},
+  circuitBreakerOptions: {},
+  bulkheadOptions: {},
+  logger: console, // or winston.createLogger({ ... })
+});
+```
+
+pino expects metadata first; a small adapter is enough:
+
+```ts
+const logger: Logger = {
+  debug: (message, meta) => pinoLogger.debug(meta ?? {}, message),
+  info: (message, meta) => pinoLogger.info(meta ?? {}, message),
+  warn: (message, meta) => pinoLogger.warn(meta ?? {}, message),
+  error: (message, meta) => pinoLogger.error(meta ?? {}, message),
+};
+```
+
+Emitted messages: circuit breaker transitions (`debug`), errors observed by the
+circuit breaker (`error`, with the original error in `meta.error`) and, after
+`connect()`, client metrics every 10 seconds (`debug`). `CircuitBreaker`,
+`Bulkhead` and `BulkheadRegistry` also accept a logger as the last constructor
+argument.
 
 ### Development
 

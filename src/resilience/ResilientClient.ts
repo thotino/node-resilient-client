@@ -1,6 +1,7 @@
 import { Bulkhead } from "./Bulkhead";
 import { CircuitBreaker } from "./CircuitBreaker";
-import { logger } from "./logger";
+import { noopLogger } from "./logger";
+import type { Logger } from "./logger";
 import { Retry } from "./Retry";
 import { ResultInspector } from "./ResultInspector";
 import type { InspectResult } from "./ResultInspector";
@@ -14,12 +15,15 @@ export abstract class ResilientClient {
     readonly circuitBreaker: CircuitBreaker;
     #metricsInterval: NodeJS.Timeout | null = null;
     readonly #inspectResult: InspectResult | undefined;
+    readonly #logger: Logger;
     constructor(options: ResilienceClientConfig) {
+        this.#logger = options.logger ?? noopLogger;
         this.retry = new Retry(options.retryOptions);
-        this.bulkhead = new Bulkhead(options.bulkheadOptions);
+        this.bulkhead = new Bulkhead(options.bulkheadOptions, this.#logger);
         this.circuitBreaker = new CircuitBreaker(
             options.circuitBreakerOptions,
             this.retry.classifier,
+            this.#logger,
         );
         this.#inspectResult = options.inspectResult;
     }
@@ -45,7 +49,7 @@ export abstract class ResilientClient {
                     retry: this.retry.getMetrics(),
                     circuitBreaker: this.circuitBreaker.getState(),
                 };
-                logger.debug("[Client]:: Metrics", metrics);
+                this.#logger.debug("[Client]:: Metrics", metrics);
             }, 10_000);
         }
     }

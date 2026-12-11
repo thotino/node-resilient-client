@@ -33,3 +33,4 @@ export {
 export type { InvalidOptionComponent } from "./resilience/errors/InvalidOptionError";
 export * from "./resilience/constants";
 export type * from "./resilience/types";
+export type { Logger } from "./resilience/logger";

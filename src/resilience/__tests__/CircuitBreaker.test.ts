@@ -608,3 +608,33 @@ describe("execution bounded by a signal", () => {
         expect(circuitBreaker.getState().state).toBe("closed");
     });
 });
+
+describe("CircuitBreaker logging", () => {
+    it("reports failures and state transitions to the injected logger", async () => {
+        const logger = {
+            debug: vi.fn(),
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+        };
+        const circuitBreaker = new CircuitBreaker(
+            defaultOptions,
+            undefined,
+            logger,
+        );
+        const failure = serviceFailure("service unavailable");
+
+        await expect(
+            circuitBreaker.execute(async () => {
+                throw failure;
+            }),
+        ).rejects.toBeInstanceOf(ResilienceError);
+
+        expect(logger.error).toHaveBeenCalledWith("[CircuitBreaker]", {
+            error: failure,
+        });
+        expect(logger.debug).toHaveBeenCalledWith(
+            "[CircuitBreaker]: closed -> open",
+        );
+    });
+});

@@ -159,3 +159,90 @@ describe.each([
         expect(inspectResult).toHaveBeenCalledWith("done");
     });
 });
+
+describe.each([
+    ["LogicalOperationResilientClient", LogicalOperationResilientClient],
+    ["PerAttemptResilientClient", PerAttemptResilientClient],
+])("%s logging", (_name, Client) => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("forwards circuit breaker events to the injected logger", async () => {
+        const logger = {
+            debug: vi.fn(),
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+        };
+        const client = new Client({
+            ...config,
+            circuitBreakerOptions: { failureThreshold: 1 },
+            logger,
+        });
+
+        await expect(
+            client.execute(
+                async () => {
+                    throw new HttpResponseError(
+                        new Response(null, { status: 503 }),
+                    );
+                },
+                { cancelSignal: new AbortController().signal },
+            ),
+        ).rejects.toBeInstanceOf(ResilienceError);
+
+        expect(logger.error).toHaveBeenCalled();
+        expect(logger.debug).toHaveBeenCalledWith(
+            "[CircuitBreaker]: closed -> open",
+        );
+    });
+
+    it("emits client metrics through the injected logger after connect", async () => {
+        vi.useFakeTimers();
+        const logger = {
+            debug: vi.fn(),
+            info: vi.fn(),
+            warn: vi.fn(),
+            error: vi.fn(),
+        };
+        const client = new Client({ ...config, logger });
+        await client.connect();
+
+        await vi.advanceTimersByTimeAsync(10_000);
+        await client.close();
+
+        expect(logger.debug).toHaveBeenCalledWith(
+            "[Client]:: Metrics",
+            expect.objectContaining({
+                bulkhead: expect.any(Object),
+                retry: expect.any(Object),
+                circuitBreaker: expect.any(Object),
+            }),
+        );
+    });
+
+    it("stays silent without an injected logger", async () => {
+        const writes = [
+            vi.spyOn(process.stdout, "write"),
+            vi.spyOn(process.stderr, "write"),
+        ];
+        const client = new Client(config);
+
+        await expect(
+            client.execute(
+                async () => {
+                    throw new HttpResponseError(
+                        new Response(null, { status: 503 }),
+                    );
+                },
+                { cancelSignal: new AbortController().signal },
+            ),
+        ).rejects.toBeInstanceOf(ResilienceError);
+
+        for (const write of writes) {
+            expect(write).not.toHaveBeenCalled();
+            write.mockRestore();
+        }
+    });
+});

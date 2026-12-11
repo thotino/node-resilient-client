@@ -1,4 +1,5 @@
 import { JitterStatuses } from "./constants";
+import type { Logger } from "./logger";
 export interface ErrorClassification {
     readonly isRetryable: boolean;
     readonly isCircuitBreakerFailure: boolean;
@@ -30,4 +31,5 @@ export interface ResilienceClientConfig {
     readonly circuitBreakerOptions: Partial<CircuitBreakerOptions>;
     readonly bulkheadOptions: Partial<BulkheadOptions>;
     readonly inspectResult?: (result: unknown) => Error | null;
+    readonly logger?: Logger;
 }
