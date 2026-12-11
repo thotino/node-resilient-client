@@ -2,13 +2,16 @@
  * @see https://oneuptime.com/blog/post/2026-01-06-nodejs-retry-exponential-backoff/view#circuit-breaker-pattern
  */
 
-import { CircuitBreakerHalfOpenError } from "./errors/CircuitBreakerHalfOpenError";
-import { CircuitBreakerOpenError } from "./errors/CircuitBreakerOpenError";
-import { InvalidCircuitBreakerOptionError } from "./errors/InvalidCircuitBreakerOptionError";
-import { ResilienceError } from "./errors/ResilienceError";
+import { ErrorClassifier } from "./errors/ErrorClassifier";
+import { InvalidCircuitBreakerOptionError } from "./errors/InvalidOptionError";
+import {
+    CircuitBreakerHalfOpenError,
+    CircuitBreakerOpenError,
+    ResilienceError,
+} from "./errors/ResilienceError";
 import { logger } from "./logger";
 import { raceWithSignal } from "./signals";
-import type { CircuitBreakerOptions, ResilienceErrorInterface } from "./types";
+import type { CircuitBreakerOptions } from "./types";
 
 enum CircuitBreakerStates {
     CLOSED = "closed",
@@ -36,7 +39,12 @@ export class CircuitBreaker {
     #lastFailure: number | null = null;
     #halfOpenAttemps = 0;
     #stateInterval: NodeJS.Timeout | null = null;
-    constructor(options: Partial<CircuitBreakerOptions>) {
+    readonly #classifier: ErrorClassifier;
+    constructor(
+        options: Partial<CircuitBreakerOptions>,
+        classifier: ErrorClassifier = ErrorClassifier.DEFAULT,
+    ) {
+        this.#classifier = classifier;
         const resolvedOptions = {
             ...DEFAULT_CIRCUIT_BREAKER_OPTIONS,
             ...options,
@@ -97,12 +105,8 @@ export class CircuitBreaker {
             this.#settle(isProbe, CallOutcomes.SUCCESS);
             return result;
         } catch (err) {
-            const error = ResilienceError.ensureError(err);
-            logger.error("[CircuitBreaker]", { error });
-            const normalizedError = ResilienceError.from(
-                error,
-                ResilienceError.classifyError(error),
-            );
+            logger.error("[CircuitBreaker]", { error: err });
+            const normalizedError = this.#classifier.toResilienceError(err);
             this.#settle(
                 isProbe,
                 CircuitBreaker.#isFailure(normalizedError)
@@ -167,7 +171,7 @@ export class CircuitBreaker {
             this.#failures = 0;
         }
     }
-    static #isFailure(error: ResilienceErrorInterface) {
+    static #isFailure(error: ResilienceError) {
         return error.isCircuitBreakerFailure;
     }
 

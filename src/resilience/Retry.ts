@@ -2,24 +2,18 @@
  * @see https://oneuptime.com/blog/post/2026-01-06-nodejs-retry-exponential-backoff/view
  */
 
-import { CustomTimeoutError } from "./errors/CustomTimeoutError";
-import { GlobalTimeoutError } from "./errors/GlobalTimeoutError";
-import { InvalidRetryOptionError } from "./errors/InvalidRetryOptionError";
+import {
+    CustomTimeoutError,
+    GlobalTimeoutError,
+    ResilienceError,
+} from "./errors/ResilienceError";
+import { InvalidRetryOptionError } from "./errors/InvalidOptionError";
+import { ErrorClassifier } from "./errors/ErrorClassifier";
 import { setTimeout as setTimeoutPromise } from "node:timers/promises";
-import type { ResilienceErrorInterface, RetryOptions } from "./types";
-import { ResilienceError } from "./errors/ResilienceError";
+import type { RetryOptions } from "./types";
 import { JitterStatuses } from "./constants";
 import { raceWithSignal } from "./signals";
-const RETRYABLE_ERRORS = new Set([
-    "ETIMEDOUT",
-    "ECONNRESET",
-    "ECONNREFUSED",
-    "EPIPE",
-    "ENOTFOUND",
-    "ENETUNREACH",
-    "EAI_AGAIN",
-]);
-const RETRYABLE_STATUS_CODES = new Set<number>([408, 429, 500, 502, 503, 504]);
+const RETRY_AFTER_STATUS_CODES = new Set<number>([429, 503]);
 
 const DEFAULT_OPTIONS: RetryOptions = {
     maxAttempts: 3,
@@ -38,8 +32,7 @@ export class Retry {
     #factor: number = 2;
     #jitter: JitterStatuses = JitterStatuses.FULL;
     #timeout: number = 30000;
-    #retryableErrors: Set<string>;
-    #retryableStatusCodes: Set<number>;
+    readonly classifier: ErrorClassifier;
     #metrics: {
         totalAttempts: number;
         totalAttemptsDurationMs: number;
@@ -67,25 +60,24 @@ export class Retry {
         this.#factor = resolvedOptions.factor;
         this.#jitter = resolvedOptions.jitter;
         this.#timeout = resolvedOptions.timeout;
-        this.#retryableErrors = new Set([
-            ...RETRYABLE_ERRORS,
-            ...(options.retryableErrors ?? []),
-        ]);
-        this.#retryableStatusCodes = new Set([
-            ...RETRYABLE_STATUS_CODES,
-            ...(options.retryableStatusCodes ?? []),
-        ]);
+        this.classifier = new ErrorClassifier({
+            retryableErrors: resolvedOptions.retryableErrors,
+            retryableStatusCodes: resolvedOptions.retryableStatusCodes,
+        });
     }
     #getHeader(headers: Headers, name: string) {
         if (headers == null) return null;
         return headers.get(name) ?? null;
     }
     #getRetryAfter(error: ResilienceError) {
-        const headers =
-            error.cause instanceof Response ? error.cause.headers : null;
-        if (headers == null) {
+        const response = ErrorClassifier.findHttpResponse(error.cause);
+        if (
+            response == null ||
+            !RETRY_AFTER_STATUS_CODES.has(response.status)
+        ) {
             return null;
         }
+        const headers = response.headers;
         const retryAfter = this.#getHeader(headers, "retry-after");
         if (retryAfter == null) return null;
         const seconds = Number(retryAfter);
@@ -132,6 +124,7 @@ export class Retry {
         error: ResilienceError,
     ) {
         const retryAfter = this.#getRetryAfter(error);
+        error.retryAfterMs = retryAfter;
         if (retryAfter != null) {
             if (retryAfter > this.#maxDelay) {
                 return null;
@@ -140,7 +133,7 @@ export class Retry {
         }
         return this.#calculateDelayWithJitter(initialDelay, prevDelay, attempt);
     }
-    #isRetryable(error: ResilienceErrorInterface) {
+    #isRetryable(error: ResilienceError) {
         return error.isRetryable;
     }
     async execute<T>(
@@ -176,14 +169,7 @@ export class Retry {
                         performance.now() - t0;
                 }
             } catch (err) {
-                const error = ResilienceError.ensureError(err);
-                const resilientError = ResilienceError.from(
-                    error,
-                    ResilienceError.classifyError(error, {
-                        retryableErrors: this.#retryableErrors,
-                        retryableStatusCodes: this.#retryableStatusCodes,
-                    }),
-                );
+                const resilientError = this.classifier.toResilienceError(err);
                 lastError = resilientError;
                 if (
                     attempt === this.#maxAttempts ||

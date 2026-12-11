@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CustomTimeoutError, ResilienceError } from "../errors/ResilienceError";
+import { HttpResponseError } from "../errors/HttpResponseError";
 import { JitterStatuses } from "../constants";
-import { CustomTimeoutError } from "../errors/CustomTimeoutError";
 import {
     LogicalOperationResilientClient,
     PerAttemptResilientClient,
@@ -53,5 +54,108 @@ describe.each([
 
         expect(client.bulkhead.getMetrics().availablePermits).toBe(1);
         expect(client.circuitBreaker.getState().failures).toBe(1);
+    });
+});
+
+const retryingConfig: ResilienceClientConfig = {
+    retryOptions: {
+        maxAttempts: 3,
+        initialDelay: 1,
+        maxDelay: 1,
+        jitter: JitterStatuses.NONE,
+        timeout: 1_000,
+    },
+    circuitBreakerOptions: { failureThreshold: 10 },
+    bulkheadOptions: {},
+};
+
+function executeWith<T>(
+    client: LogicalOperationResilientClient | PerAttemptResilientClient,
+    operation: () => Promise<T>,
+) {
+    return client.execute(operation, {
+        cancelSignal: new AbortController().signal,
+    });
+}
+
+describe.each([
+    ["LogicalOperationResilientClient", LogicalOperationResilientClient],
+    ["PerAttemptResilientClient", PerAttemptResilientClient],
+])("%s error handling", (_name, Client) => {
+    it("retries a custom retryable system error", async () => {
+        const client = new Client({
+            ...retryingConfig,
+            retryOptions: {
+                ...retryingConfig.retryOptions,
+                retryableErrors: ["ECUSTOM"],
+            },
+        });
+        const failingOperation = vi.fn(async () => {
+            throw new Error("custom", { cause: { code: "ECUSTOM" } });
+        });
+
+        await expect(
+            executeWith(client, failingOperation),
+        ).rejects.toMatchObject({ isRetryable: true });
+        expect(failingOperation).toHaveBeenCalledTimes(3);
+    });
+
+    it("retries a thrown transient HttpResponseError until it succeeds", async () => {
+        const client = new Client(retryingConfig);
+        const flakyOperation = vi
+            .fn<() => Promise<string>>()
+            .mockRejectedValueOnce(
+                new HttpResponseError(new Response(null, { status: 503 })),
+            )
+            .mockResolvedValueOnce("ok");
+
+        await expect(executeWith(client, flakyOperation)).resolves.toBe("ok");
+        expect(flakyOperation).toHaveBeenCalledTimes(2);
+    });
+
+    it("treats a returned transient response as a failure", async () => {
+        const client = new Client(retryingConfig);
+        const unavailableOperation = vi.fn(
+            async () => new Response(null, { status: 503 }),
+        );
+
+        const error = await executeWith(client, unavailableOperation).catch(
+            (reason: unknown) => reason,
+        );
+
+        expect(error).toBeInstanceOf(ResilienceError);
+        expect(error).toMatchObject({ httpStatus: 503, isRetryable: true });
+        expect(unavailableOperation).toHaveBeenCalledTimes(3);
+        expect(client.circuitBreaker.getState().failures).toBeGreaterThan(0);
+    });
+
+    it("returns a non-transient response unchanged", async () => {
+        const client = new Client(retryingConfig);
+        const notFound = new Response("missing", { status: 404 });
+        const notFoundOperation = vi.fn(async () => notFound);
+
+        const result = await executeWith(client, notFoundOperation);
+
+        expect(result).toBe(notFound);
+        await expect(result.text()).resolves.toBe("missing");
+        expect(notFoundOperation).toHaveBeenCalledOnce();
+    });
+
+    it("rejects with the error produced by inspectResult", async () => {
+        const inspectResult = vi.fn((result: unknown) =>
+            result === "busy"
+                ? new Error("busy", { cause: { code: "ECONNRESET" } })
+                : null,
+        );
+        const client = new Client({ ...retryingConfig, inspectResult });
+        const busyOperation = vi
+            .fn<() => Promise<string>>()
+            .mockResolvedValueOnce("busy")
+            .mockResolvedValueOnce("done");
+
+        await expect(executeWith(client, busyOperation)).resolves.toBe("done");
+        expect(busyOperation).toHaveBeenCalledTimes(2);
+        expect(inspectResult).toHaveBeenCalledWith("busy");
+        expect(inspectResult).toHaveBeenCalledWith("done");
     });
 });

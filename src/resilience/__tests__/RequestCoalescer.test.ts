@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { ResilienceError } from "../errors/ResilienceError";
 import { LogicalOperationResilientClient } from "../ResilientClient";
 import { RequestCoalescer } from "../RequestCoalescer";
 import { JitterStatuses } from "../constants";
-import { ResilienceError } from "../errors/ResilienceError";
 
 function deferred<T>() {
     let resolve!: (value: T) => void;

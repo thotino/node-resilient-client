@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+    BulkheadRejectedError,
+    BulkheadTimeoutError,
+    ResilienceError,
+} from "../errors/ResilienceError";
 import { Bulkhead } from "../Bulkhead";
 import { CircuitBreaker } from "../CircuitBreaker";
-import { BulkheadRejectedError } from "../errors/BulkheadRejectedError";
-import { BulkheadTimeoutError } from "../errors/BulkheadTimeoutError";
-import { ResilienceError } from "../errors/ResilienceError";
 
 function createBulkhead() {
     return new Bulkhead({});
@@ -159,10 +161,9 @@ describe("Bulkhead", () => {
             signal: new AbortController().signal,
         });
 
-        const rejection =
-            await expect(waiting).rejects.toBeInstanceOf(BulkheadTimeoutError);
+        const rejection = waiting.catch((error: unknown) => error);
         await vi.advanceTimersByTimeAsync(10_000);
-        await rejection;
+        expect(await rejection).toBeInstanceOf(BulkheadTimeoutError);
         expect(bulkhead.getMetrics().waitingCount).toBe(0);
 
         const replacementOperation = vi.fn(async () => "replacement");

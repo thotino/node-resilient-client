@@ -2,11 +2,14 @@
  * @see https://oneuptime.com/blog/post/2026-01-24-bulkhead-pattern-nodejs/view
  */
 
-import { BulkheadAcquisitionAbortedError } from "./errors/BulkheadAcquisitionAbortedError";
-import { BulkheadRejectedError } from "./errors/BulkheadRejectedError";
-import { BulkheadTimeoutError } from "./errors/BulkheadTimeoutError";
-import { InvalidBulkheadOptionError } from "./errors/InvalidBulkheadOptionError";
-import { ResilienceError } from "./errors/ResilienceError";
+import { ErrorClassifier } from "./errors/ErrorClassifier";
+import { InvalidBulkheadOptionError } from "./errors/InvalidOptionError";
+import {
+    BulkheadAcquisitionAbortedError,
+    BulkheadRejectedError,
+    BulkheadTimeoutError,
+    ResilienceError,
+} from "./errors/ResilienceError";
 import { logger } from "./logger";
 import type { BulkheadOptions } from "./types";
 
@@ -90,14 +93,12 @@ export class Bulkhead {
             const onAbort = () => {
                 if (!this.#removeWaiter(waiter!)) return;
                 this.#cleanupWaiter(waiter!);
-                const reason = signal.reason;
-                const abortError = ResilienceError.from(
-                    new Error("Bulkhead acquisition aborted", {
-                        cause: reason,
-                    }),
-                    ResilienceError.classifyError(reason),
+                reject(
+                    Bulkhead.#abortError(
+                        signal.reason,
+                        "Bulkhead acquisition aborted",
+                    ),
                 );
-                reject(abortError);
             };
             const timer = setTimeout(() => {
                 if (!this.#removeWaiter(waiter!)) return;
@@ -158,19 +159,13 @@ export class Bulkhead {
         options: { signal: AbortSignal },
     ) {
         if (options.signal.aborted) {
-            throw ResilienceError.from(
-                new Error("", { cause: options.signal.reason }),
-                ResilienceError.classifyError(options.signal.reason),
-            );
+            throw Bulkhead.#abortError(options.signal.reason);
         }
         await this.#acquire({ signal: options.signal });
         let success = true;
         try {
             if (options.signal.aborted) {
-                throw ResilienceError.from(
-                    new Error("", { cause: options.signal.reason }),
-                    ResilienceError.classifyError(options.signal.reason),
-                );
+                throw Bulkhead.#abortError(options.signal.reason);
             }
             return await fn({ signal: options.signal });
         } catch (error) {
@@ -179,6 +174,13 @@ export class Bulkhead {
         } finally {
             this.#release(success);
         }
+    }
+    static #abortError(reason: unknown, message: string = "") {
+        const classifier = ErrorClassifier.DEFAULT;
+        return classifier.wrap(
+            new Error(message, { cause: reason }),
+            classifier.classify(reason),
+        );
     }
     getMetrics() {
         return {

@@ -1,98 +1,167 @@
-import type { ErrorClassification, ResilienceErrorInterface } from "../types";
-const RETRYABLE_ERRORS = new Set([
-    "ETIMEDOUT",
-    "ECONNRESET",
-    "ECONNREFUSED",
-    "EPIPE",
-    "ENOTFOUND",
-    "ENETUNREACH",
-    "EAI_AGAIN",
-]);
-const RETRYABLE_STATUS_CODES = new Set<number>([408, 429, 500, 502, 503, 504]);
+export enum ResilienceErrorCodes {
+    ATTEMPT_TIMEOUT = "ERR_ATTEMPT_TIMEOUT",
+    OPERATION_TIMEOUT = "ERR_OPERATION_TIMEOUT",
+    CIRCUIT_BREAKER_OPEN = "ERR_CIRCUIT_BREAKER_OPEN",
+    CIRCUIT_BREAKER_HALF_OPEN = "ERR_CIRCUIT_BREAKER_HALF_OPEN",
+    BULKHEAD_REJECTED = "ERR_BULKHEAD_REJECTED",
+    BULKHEAD_TIMED_OUT = "ERR_BULKHEAD_TIMED_OUT",
+    BULKHEAD_ACQUISITION_ABORTED = "ERR_BULKHEAD_ACQUISITION_ABORTED",
+    UNEXPECTED_ERROR = "ERR_UNEXPECTED_ERROR",
+}
 
-export class ResilienceError extends Error implements ResilienceErrorInterface {
-    isCircuitBreakerFailure: boolean;
-    isRetryable: boolean;
-    code: string;
-    message: string;
-    constructor(
-        message: string,
-        code: string,
-        isRetryable: boolean,
-        isCircuitBreakerFailure: boolean,
-        cause: unknown,
-    ) {
-        super(message, { cause });
-        this.message = message;
-        this.code = code;
-        this.isRetryable = isRetryable;
-        this.isCircuitBreakerFailure = isCircuitBreakerFailure;
+export type InternalErrorCode = Exclude<
+    ResilienceErrorCodes,
+    ResilienceErrorCodes.UNEXPECTED_ERROR
+>;
+
+export interface ResilienceErrorDefinition {
+    readonly message: string;
+    readonly isRetryable: boolean;
+    readonly isCircuitBreakerFailure: boolean;
+}
+
+export interface ResilienceErrorOptions extends ResilienceErrorDefinition {
+    readonly code: string;
+    readonly cause?: unknown;
+    readonly httpStatus?: number | null;
+}
+
+export const RESILIENCE_ERROR_DEFINITIONS: Readonly<
+    Record<InternalErrorCode, ResilienceErrorDefinition>
+> = {
+    [ResilienceErrorCodes.ATTEMPT_TIMEOUT]: {
+        message: "Attempt timedout",
+        isRetryable: true,
+        isCircuitBreakerFailure: true,
+    },
+    [ResilienceErrorCodes.OPERATION_TIMEOUT]: {
+        message: "Timeout",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+    [ResilienceErrorCodes.CIRCUIT_BREAKER_OPEN]: {
+        message: "Circuit breaker is open",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+    [ResilienceErrorCodes.CIRCUIT_BREAKER_HALF_OPEN]: {
+        message: "Circuit breaker is half open, waiting for test requests",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+    [ResilienceErrorCodes.BULKHEAD_REJECTED]: {
+        message: "Bulkhead is full",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+    [ResilienceErrorCodes.BULKHEAD_TIMED_OUT]: {
+        message: "Bulkhead timed out",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+    [ResilienceErrorCodes.BULKHEAD_ACQUISITION_ABORTED]: {
+        message: "Bulkhead acquisition aborted",
+        isRetryable: false,
+        isCircuitBreakerFailure: false,
+    },
+};
+
+export class ResilienceError extends Error {
+    readonly code: string;
+    readonly isRetryable: boolean;
+    readonly isCircuitBreakerFailure: boolean;
+    readonly httpStatus: number | null;
+    retryAfterMs: number | null = null;
+
+    constructor(options: ResilienceErrorOptions) {
+        super(options.message, { cause: options.cause ?? null });
+        this.code = options.code;
+        this.isRetryable = options.isRetryable;
+        this.isCircuitBreakerFailure = options.isCircuitBreakerFailure;
+        this.httpStatus = options.httpStatus ?? null;
     }
 
-    static from(error: Error, options: ErrorClassification) {
-        if (error instanceof ResilienceError) return error;
-        const code =
-            error.cause instanceof Response
-                ? error.cause.statusText
-                : "ERR_UNEXPECTED_ERROR";
-        return new ResilienceError(
-            error.message,
-            code,
-            options.isRetryable,
-            options.isCircuitBreakerFailure,
-            error,
+    static definitionOf(
+        code: InternalErrorCode,
+        cause: unknown = null,
+    ): ResilienceErrorOptions {
+        return { ...RESILIENCE_ERROR_DEFINITIONS[code], code, cause };
+    }
+}
+
+export class CustomTimeoutError extends ResilienceError {
+    constructor() {
+        super(
+            ResilienceError.definitionOf(ResilienceErrorCodes.ATTEMPT_TIMEOUT),
         );
     }
-    static ensureError(value: unknown) {
-        if (value instanceof Error) return value;
-        let stringifiedValue = "";
-        try {
-            stringifiedValue = JSON.stringify(value);
-        } catch (_) {} // eslint-disable-line
-        const error = new Error(stringifiedValue);
-        return error;
+}
+
+export class GlobalTimeoutError extends ResilienceError {
+    constructor() {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.OPERATION_TIMEOUT,
+            ),
+        );
     }
-    static classifyError(
-        value: unknown,
-        options?: {
-            retryableErrors?: Set<string>;
-            retryableStatusCodes?: Set<number>;
-        },
-    ) {
-        if (value instanceof ResilienceError) {
-            return {
-                isRetryable: value.isRetryable,
-                isCircuitBreakerFailure: value.isCircuitBreakerFailure,
-            };
-        }
-        const cause = value instanceof Error ? value.cause : null;
-        const causeStatus = cause instanceof Response ? cause.status : null;
-        const causeCode =
-            typeof cause == "object" &&
-            cause != null &&
-            Object.hasOwn(cause, "code") &&
-            "code" in cause &&
-            typeof cause.code === "string"
-                ? cause.code
-                : null;
-        const resolvedRetryableErrors = new Set([
-            ...RETRYABLE_ERRORS,
-            ...(options?.retryableErrors ?? []),
-        ]);
-        const resolvedRetryableStatusCodes = new Set([
-            ...RETRYABLE_STATUS_CODES,
-            ...(options?.retryableStatusCodes ?? []),
-        ]);
-        if (
-            (causeStatus != null &&
-                resolvedRetryableStatusCodes.has(causeStatus)) ||
-            (causeCode != null && resolvedRetryableErrors.has(causeCode))
-        ) {
-            return {
-                isRetryable: true,
-                isCircuitBreakerFailure: true,
-            };
-        }
-        return { isRetryable: false, isCircuitBreakerFailure: false };
+}
+
+export class CircuitBreakerOpenError extends ResilienceError {
+    constructor() {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.CIRCUIT_BREAKER_OPEN,
+            ),
+        );
+    }
+}
+
+export class CircuitBreakerHalfOpenError extends ResilienceError {
+    constructor() {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.CIRCUIT_BREAKER_HALF_OPEN,
+            ),
+        );
+    }
+}
+
+export class BulkheadRejectedError extends ResilienceError {
+    readonly details: {
+        name: string;
+        maxConcurrent: number;
+        waitLength: number;
+    };
+    constructor(name: string, maxConcurrent: number, waitLength: number) {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.BULKHEAD_REJECTED,
+            ),
+        );
+        this.details = { name, maxConcurrent, waitLength };
+    }
+}
+
+export class BulkheadTimeoutError extends ResilienceError {
+    readonly details: { name: string; timeout: number };
+    constructor(name: string, timeout: number) {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.BULKHEAD_TIMED_OUT,
+            ),
+        );
+        this.details = { name, timeout };
+    }
+}
+
+export class BulkheadAcquisitionAbortedError extends ResilienceError {
+    constructor(cause: unknown) {
+        super(
+            ResilienceError.definitionOf(
+                ResilienceErrorCodes.BULKHEAD_ACQUISITION_ABORTED,
+                cause,
+            ),
+        );
     }
 }

@@ -1,9 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { InvalidRetryOptionError } from "../errors/InvalidRetryOptionError";
-import { GlobalTimeoutError } from "../errors/GlobalTimeoutError";
-import { CustomTimeoutError } from "../errors/CustomTimeoutError";
-import { ResilienceError } from "../errors/ResilienceError";
+import {
+    CustomTimeoutError,
+    GlobalTimeoutError,
+    ResilienceError,
+} from "../errors/ResilienceError";
+import { InvalidRetryOptionError } from "../errors/InvalidOptionError";
 import { JitterStatuses } from "../constants";
+import { HttpResponseError } from "../errors/HttpResponseError";
 import type { RetryOptions } from "../types";
 import { Retry } from "../Retry";
 
@@ -42,16 +45,16 @@ function retryableError(message: string) {
 }
 
 function retryAfterError(value: string) {
-    return new ResilienceError(
-        "service unavailable",
-        "ERR_SERVICE_UNAVAILABLE",
-        true,
-        true,
-        new Response(null, {
+    return new ResilienceError({
+        message: "service unavailable",
+        code: "ERR_SERVICE_UNAVAILABLE",
+        isRetryable: true,
+        isCircuitBreakerFailure: true,
+        cause: new Response(null, {
             status: 503,
             headers: { "retry-after": value },
         }),
-    );
+    });
 }
 
 function deferred<T>() {
@@ -297,13 +300,12 @@ describe("Retry", () => {
 
     it("preserves an existing ResilienceError without retrying", async () => {
         const retry = createRetry();
-        const error = new ResilienceError(
-            "already classified",
-            "ERR_CUSTOM",
-            false,
-            true,
-            null,
-        );
+        const error = new ResilienceError({
+            message: "already classified",
+            code: "ERR_CUSTOM",
+            isRetryable: false,
+            isCircuitBreakerFailure: true,
+        });
         const operation = vi.fn(async () => {
             throw error;
         });
@@ -547,6 +549,101 @@ describe("Retry", () => {
             }),
         ).rejects.toBe(error);
         expect(operation).toHaveBeenCalledTimes(1);
+        expect(error.retryAfterMs).toBe(1_000);
+    });
+
+    it.each([
+        [
+            "a thrown HttpResponseError",
+            () =>
+                new HttpResponseError(
+                    new Response(null, {
+                        status: 503,
+                        headers: { "retry-after": "2" },
+                    }),
+                ),
+        ],
+        [
+            "an Error caused by a Response",
+            () =>
+                new Error("service unavailable", {
+                    cause: new Response(null, {
+                        status: 429,
+                        headers: { "retry-after": "2" },
+                    }),
+                }),
+        ],
+    ])("reads Retry-After from %s", async (_name, createError) => {
+        vi.useFakeTimers();
+        const retry = createRetry({
+            initialDelay: 10,
+            maxDelay: 5_000,
+            jitter: JitterStatuses.NONE,
+        });
+        const operation = vi
+            .fn<() => Promise<string>>()
+            .mockRejectedValueOnce(createError())
+            .mockResolvedValueOnce("ok");
+
+        const execution = retry.execute(operation, {
+            cancelSignal: new AbortController().signal,
+        });
+        await vi.advanceTimersByTimeAsync(1_999);
+        expect(operation).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+
+        await expect(execution).resolves.toBe("ok");
+        expect(operation).toHaveBeenCalledTimes(2);
+    });
+
+    it("abandons a thrown HttpResponseError whose Retry-After exceeds maxDelay", async () => {
+        const retry = createRetry({ maxDelay: 500 });
+        const operation = vi.fn(async () => {
+            throw new HttpResponseError(
+                new Response(null, {
+                    status: 503,
+                    headers: { "retry-after": "10" },
+                }),
+            );
+        });
+
+        const error = await retry
+            .execute(operation, {
+                cancelSignal: new AbortController().signal,
+            })
+            .catch((reason: unknown) => reason);
+
+        expect(error).toBeInstanceOf(ResilienceError);
+        expect(error).toMatchObject({ httpStatus: 503, retryAfterMs: 10_000 });
+        expect(operation).toHaveBeenCalledOnce();
+    });
+
+    it("ignores Retry-After on a status other than 429 and 503", async () => {
+        vi.useFakeTimers();
+        const retry = createRetry({
+            initialDelay: 20,
+            maxDelay: 500,
+            jitter: JitterStatuses.NONE,
+        });
+        const operation = vi
+            .fn<() => Promise<string>>()
+            .mockRejectedValueOnce(
+                new HttpResponseError(
+                    new Response(null, {
+                        status: 500,
+                        headers: { "retry-after": "10" },
+                    }),
+                ),
+            )
+            .mockResolvedValueOnce("ok");
+
+        const execution = retry.execute(operation, {
+            cancelSignal: new AbortController().signal,
+        });
+        await vi.advanceTimersByTimeAsync(20);
+
+        await expect(execution).resolves.toBe("ok");
+        expect(operation).toHaveBeenCalledTimes(2);
     });
 
     it("uses configured backoff when Retry-After is not in the error cause", async () => {

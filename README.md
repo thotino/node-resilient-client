@@ -50,8 +50,13 @@ de tentative couvre aussi l’attente d’une place dans le bulkhead.
   `min(initialDelay × factor^(tentative − 1), maxDelay)`.
 - Les stratégies de jitter disponibles sont `none`, `full`, `equal` et
   `decorrelate`.
-- Un en-tête HTTP `Retry-After` valide peut remplacer le délai calculé. Si le
-  délai demandé dépasse `maxDelay`, le retry est abandonné.
+- Sur une réponse 429 ou 503, un en-tête `Retry-After` valide (secondes ou
+  date HTTP) remplace le délai calculé, sans jitter. Il est ignoré pour les
+  autres statuts. Si le délai demandé dépasse `maxDelay`, le retry est
+  abandonné : l’appelant reçoit l’erreur d’origine, dont `retryAfterMs` indique
+  le délai demandé pour pouvoir replanifier. La réponse est retrouvée dans une
+  `HttpResponseError` levée par la callback, ou dans `new Error(message, {
+  cause: response })`.
 - Les erreurs réseau temporaires (`ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`,
   `EPIPE`, `ENOTFOUND`, `ENETUNREACH`, `EAI_AGAIN`) et les réponses HTTP 408,
   429, 500, 502, 503 et 504 sont retryables par défaut.
@@ -112,17 +117,24 @@ exécution ultérieure peut donc réessayer l’opération.
 ### Utilisation
 
 ```ts
-import { LogicalOperationResilientClient } from "node-resilient-client";
+import {
+  HttpResponseError,
+  LogicalOperationResilientClient,
+} from "node-resilient-client";
 
 const client = new LogicalOperationResilientClient({
   retryOptions: { maxAttempts: 3 },
   circuitBreakerOptions: { failureThreshold: 2 },
+  bulkheadOptions: {},
 });
 const abortController = new AbortController();
 
 const result = await client.execute(
-  ({ signal }) =>
-    fetch("https://example.com/data", { signal }).then((response) => response.json()),
+  async ({ signal }) => {
+    const response = await fetch("https://example.com/data", { signal });
+    if (!response.ok) throw new HttpResponseError(response);
+    return response.json();
+  },
   { cancelSignal: abortController.signal },
 );
 ```
@@ -138,10 +150,91 @@ l’annulation par l’appelant. Le travail orphelin continue en arrière-plan :
 son résultat tardif est ignoré, et le permis du bulkhead reste pris jusqu’à sa
 vraie fin, car la ressource distante est encore occupée.
 
-Les erreurs de résilience exposent notamment un code, un message, ainsi que
-les indicateurs `isRetryable` et `isCircuitBreakerFailure`. Les erreurs
-spécifiques comprennent les timeouts, l’ouverture du circuit et le rejet ou
-le timeout d’acquisition du bulkhead.
+### Erreurs
+
+Toutes les erreurs rejetées par le client sont des `ResilienceError`. Elles
+exposent `code`, `message`, `isRetryable`, `isCircuitBreakerFailure`,
+`httpStatus` (statut HTTP d’origine, ou `null`) et `cause` (erreur d’origine).
+
+Les erreurs produites par le client lui-même ont chacune une sous-classe
+(`instanceof` possible). Leur comportement est décrit dans une table unique,
+`RESILIENCE_ERROR_DEFINITIONS` :
+
+| Classe | `code` | Rejouable | Compte pour le disjoncteur |
+| --- | --- | --- | --- |
+| `CustomTimeoutError` | `ERR_ATTEMPT_TIMEOUT` | oui | oui |
+| `GlobalTimeoutError` | `ERR_OPERATION_TIMEOUT` | non | non |
+| `CircuitBreakerOpenError` | `ERR_CIRCUIT_BREAKER_OPEN` | non | non |
+| `CircuitBreakerHalfOpenError` | `ERR_CIRCUIT_BREAKER_HALF_OPEN` | non | non |
+| `BulkheadRejectedError` | `ERR_BULKHEAD_REJECTED` | non | non |
+| `BulkheadTimeoutError` | `ERR_BULKHEAD_TIMED_OUT` | non | non |
+| `BulkheadAcquisitionAbortedError` | `ERR_BULKHEAD_ACQUISITION_ABORTED` | non | non |
+
+Les erreurs levées par la callback sont converties par `ErrorClassifier`,
+partagé par le retry et le circuit breaker d’un même client. Une erreur est
+rejouable, et compte pour le disjoncteur, si son statut HTTP fait partie des
+statuts rejouables, ou si `cause.code` fait partie des codes système
+rejouables (listes par défaut complétées par `retryableStatusCodes` et
+`retryableErrors`). Sinon, elle n’est pas rejouée et reste neutre pour le
+disjoncteur. Son `code` vaut alors le `statusText` HTTP, ou
+`ERR_UNEXPECTED_ERROR`.
+
+Les erreurs de configuration héritent de `InvalidOptionError` (`code` :
+`INVALID_RETRY_OPTION`, `INVALID_CIRCUIT_BREAKER_OPTION`,
+`INVALID_BULKHEAD_OPTION`, `INVALID_RATE_LIMITER_OPTION`).
+
+### Réponses HTTP
+
+La manière recommandée de signaler une réponse HTTP en erreur est de lever une
+`HttpResponseError`. Elle copie `status`, `statusText`, `headers` et `url`, puis
+libère le body pour rendre la connexion. Pour exploiter le body d’erreur, il
+faut donc le lire **avant** de construire l’erreur. L’ancienne forme
+`new Error(message, { cause: response })` reste reconnue.
+
+Si la callback **renvoie** une `Response` au lieu de lever une erreur :
+
+- un statut rejouable ou compté comme panne (503, 429…) est transformé en
+  `HttpResponseError` : la requête est rejouée et le disjoncteur compte une
+  panne ;
+- tout autre statut (200, 404…) est renvoyé tel quel, body intact.
+
+Pour un résultat métier en échec (par exemple une réponse 200
+`{ ok: false }`), l’option `inspectResult` renvoie l’erreur à lever, ou `null` :
+
+```ts
+const client = new LogicalOperationResilientClient({
+  retryOptions: {},
+  circuitBreakerOptions: {},
+  bulkheadOptions: {},
+  inspectResult: (result) =>
+    isBusy(result) ? new Error("busy", { cause: { code: "ECONNRESET" } }) : null,
+});
+```
+
+Avec axios, il suffit d’un adaptateur dans la callback :
+
+```ts
+async ({ signal }) => {
+  try {
+    return (await axios.get(url, { signal })).data;
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response) {
+      throw new HttpResponseError(
+        new Response(null, {
+          status: error.response.status,
+          statusText: error.response.statusText,
+          headers: error.response.headers as HeadersInit,
+        }),
+      );
+    }
+    throw error;
+  }
+};
+```
+
+Limites : si la callback renvoie `response.json()` sans vérifier
+`response.ok`, le statut est perdu avant d’atteindre le client. Une erreur que
+le classifieur ne reconnaît pas n’est ni rejouée ni comptée comme panne.
 
 ### Développement
 
@@ -152,8 +245,8 @@ npm test
 npm run lint
 ```
 
-Les tests couvrent le retry, le circuit breaker, le bulkhead, le rate limiter
-et le request coalescer.
+Les tests couvrent le retry, le circuit breaker, le bulkhead, le rate limiter,
+le request coalescer et la gestion des erreurs.
 
 ---
 
@@ -198,8 +291,13 @@ per-attempt timeout also covers waiting for a bulkhead permit.
 - Exponential backoff is capped:
   `min(initialDelay × factor^(attempt − 1), maxDelay)`.
 - Available jitter strategies are `none`, `full`, `equal`, and `decorrelate`.
-- A valid HTTP `Retry-After` header can replace the calculated delay. If the
-  requested delay exceeds `maxDelay`, retrying is abandoned.
+- On a 429 or 503 response, a valid `Retry-After` header (seconds or HTTP
+  date) replaces the calculated delay, without jitter. It is ignored for other
+  statuses. If the requested delay exceeds `maxDelay`, retrying is abandoned:
+  the caller receives the original error, whose `retryAfterMs` holds the
+  requested delay so the call can be rescheduled. The response is found in an
+  `HttpResponseError` thrown by the callback, or in `new Error(message, {
+  cause: response })`.
 - Transient network errors (`ETIMEDOUT`, `ECONNRESET`, `ECONNREFUSED`, `EPIPE`,
   `ENOTFOUND`, `ENETUNREACH`, `EAI_AGAIN`) and HTTP responses 408, 429, 500,
   502, 503, and 504 are retryable by default.
@@ -259,17 +357,24 @@ can retry the operation.
 ### Usage
 
 ```ts
-import { LogicalOperationResilientClient } from "node-resilient-client";
+import {
+  HttpResponseError,
+  LogicalOperationResilientClient,
+} from "node-resilient-client";
 
 const client = new LogicalOperationResilientClient({
   retryOptions: { maxAttempts: 3 },
   circuitBreakerOptions: { failureThreshold: 2 },
+  bulkheadOptions: {},
 });
 const abortController = new AbortController();
 
 const result = await client.execute(
-  ({ signal }) =>
-    fetch("https://example.com/data", { signal }).then((response) => response.json()),
+  async ({ signal }) => {
+    const response = await fetch("https://example.com/data", { signal });
+    if (!response.ok) throw new HttpResponseError(response);
+    return response.json();
+  },
   { cancelSignal: abortController.signal },
 );
 ```
@@ -285,9 +390,88 @@ retried) or the caller cancels. The orphaned work keeps running in the
 background: its late result is ignored, and its bulkhead permit stays taken
 until it actually ends, because the remote resource is still busy.
 
-Resilience errors expose a code, a message, and the `isRetryable` and
-`isCircuitBreakerFailure` flags. Dedicated errors cover timeouts, an open
-circuit, and bulkhead acquisition rejection or timeout.
+### Errors
+
+Every error rejected by the client is a `ResilienceError`. It exposes `code`,
+`message`, `isRetryable`, `isCircuitBreakerFailure`, `httpStatus` (the original
+HTTP status, or `null`) and `cause` (the original error).
+
+Errors produced by the client itself each have a subclass (`instanceof` works).
+Their behavior is described in a single table, `RESILIENCE_ERROR_DEFINITIONS`:
+
+| Class | `code` | Retryable | Circuit breaker failure |
+| --- | --- | --- | --- |
+| `CustomTimeoutError` | `ERR_ATTEMPT_TIMEOUT` | yes | yes |
+| `GlobalTimeoutError` | `ERR_OPERATION_TIMEOUT` | no | no |
+| `CircuitBreakerOpenError` | `ERR_CIRCUIT_BREAKER_OPEN` | no | no |
+| `CircuitBreakerHalfOpenError` | `ERR_CIRCUIT_BREAKER_HALF_OPEN` | no | no |
+| `BulkheadRejectedError` | `ERR_BULKHEAD_REJECTED` | no | no |
+| `BulkheadTimeoutError` | `ERR_BULKHEAD_TIMED_OUT` | no | no |
+| `BulkheadAcquisitionAbortedError` | `ERR_BULKHEAD_ACQUISITION_ABORTED` | no | no |
+
+Errors thrown by the callback are converted by `ErrorClassifier`, shared by the
+retry and the circuit breaker of a client. An error is retryable, and counts
+as a circuit breaker failure, when its HTTP status is a retryable status or
+when `cause.code` is a retryable system code (default lists extended with
+`retryableStatusCodes` and `retryableErrors`). Otherwise it is not retried and
+is neutral for the circuit breaker; its `code` is then the HTTP `statusText`,
+or `ERR_UNEXPECTED_ERROR`.
+
+Configuration errors extend `InvalidOptionError` (`code`:
+`INVALID_RETRY_OPTION`, `INVALID_CIRCUIT_BREAKER_OPTION`,
+`INVALID_BULKHEAD_OPTION`, `INVALID_RATE_LIMITER_OPTION`).
+
+### HTTP responses
+
+The recommended way to report an HTTP error response is to throw an
+`HttpResponseError`. It copies `status`, `statusText`, `headers` and `url`,
+then releases the body so the connection can be reused: read the error body
+**before** building the error if you need it. The former
+`new Error(message, { cause: response })` form is still recognized.
+
+When the callback **returns** a `Response` instead of throwing:
+
+- a retryable or failure status (503, 429…) becomes an `HttpResponseError`:
+  the request is retried and the circuit breaker counts a failure;
+- any other status (200, 404…) is returned unchanged, body intact.
+
+For a failed business result (for example a 200 `{ ok: false }` response), the
+`inspectResult` option returns the error to throw, or `null`:
+
+```ts
+const client = new LogicalOperationResilientClient({
+  retryOptions: {},
+  circuitBreakerOptions: {},
+  bulkheadOptions: {},
+  inspectResult: (result) =>
+    isBusy(result) ? new Error("busy", { cause: { code: "ECONNRESET" } }) : null,
+});
+```
+
+With axios, an adapter in the callback is enough:
+
+```ts
+async ({ signal }) => {
+  try {
+    return (await axios.get(url, { signal })).data;
+  } catch (error) {
+    if (axios.isAxiosError(error) && error.response) {
+      throw new HttpResponseError(
+        new Response(null, {
+          status: error.response.status,
+          statusText: error.response.statusText,
+          headers: error.response.headers as HeadersInit,
+        }),
+      );
+    }
+    throw error;
+  }
+};
+```
+
+Limits: if the callback returns `response.json()` without checking
+`response.ok`, the status is lost before reaching the client. An error the
+classifier does not recognize is neither retried nor counted as a failure.
 
 ### Development
 
@@ -298,5 +482,5 @@ npm test
 npm run lint
 ```
 
-Tests cover retry, circuit breaker, bulkhead, rate limiter, and request
-coalescing.
+Tests cover retry, circuit breaker, bulkhead, rate limiter, request
+coalescing, and error handling.

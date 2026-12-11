@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+    BulkheadRejectedError,
+    CircuitBreakerHalfOpenError,
+    CircuitBreakerOpenError,
+    CustomTimeoutError,
+    ResilienceError,
+} from "../errors/ResilienceError";
 import { CircuitBreaker } from "../CircuitBreaker";
-import { BulkheadRejectedError } from "../errors/BulkheadRejectedError";
-import { CircuitBreakerHalfOpenError } from "../errors/CircuitBreakerHalfOpenError";
-import { CircuitBreakerOpenError } from "../errors/CircuitBreakerOpenError";
-import { CustomTimeoutError } from "../errors/CustomTimeoutError";
-import { ResilienceError } from "../errors/ResilienceError";
 import type { CircuitBreakerOptions } from "../types";
 
 const defaultOptions: CircuitBreakerOptions = {

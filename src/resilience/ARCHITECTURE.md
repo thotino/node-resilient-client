@@ -34,6 +34,13 @@ Les erreurs rejouables sont:
 Les erreurs à ne pas réessayer:
 * les erreurs HTTP 400, 401, 403, 404, 409, 422
 Le signal de timeout global et celui de la tentative sont combinés. Ainsi chaque requête peut être annulé par l'un ou l'autre des deux signaux.
+## Classification des erreurs
+La classification est centralisée dans `ErrorClassifier`. Une seule instance, construite par le Retry à partir de `retryableErrors` et `retryableStatusCodes`, est partagée avec le CircuitBreaker du même client. Les deux patterns prennent donc toujours la même décision sur une même erreur.
+
+Le comportement des erreurs produites par le client est décrit dans une table unique, `RESILIENCE_ERROR_DEFINITIONS` (`errors/ResilienceError.ts`).
+
+Une réponse HTTP en erreur est signalée par une `HttpResponseError` levée par la callback. Si la callback renvoie une `Response` dont le statut est rejouable ou compté comme panne, le client la transforme lui-même en `HttpResponseError` (`ResultInspector`), pour que le disjoncteur ne compte pas un faux succès. L'option `inspectResult` couvre les résultats métier en échec.
+
 ## Circuit breaker
 Décider quelles erreurs déclenchent l'ouverture du disjoncteur.
 Traiter le problème de la concurrence si plusieurs requêtes arrivent au moment où le circuit est ouvvert. J'utilise une coalescence de requêtes mais au niveau du client et non pas au niveau du circuit breaker.

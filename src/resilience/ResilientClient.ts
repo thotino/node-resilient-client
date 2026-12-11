@@ -2,17 +2,39 @@ import { Bulkhead } from "./Bulkhead";
 import { CircuitBreaker } from "./CircuitBreaker";
 import { logger } from "./logger";
 import { Retry } from "./Retry";
+import { ResultInspector } from "./ResultInspector";
+import type { InspectResult } from "./ResultInspector";
 import type { ResilienceClientConfig } from "./types";
+
+type Operation<T> = (options: { signal: AbortSignal }) => Promise<T>;
 
 export abstract class ResilientClient {
     readonly retry: Retry;
     readonly bulkhead: Bulkhead;
     readonly circuitBreaker: CircuitBreaker;
     #metricsInterval: NodeJS.Timeout | null = null;
+    readonly #inspectResult: InspectResult | undefined;
     constructor(options: ResilienceClientConfig) {
         this.retry = new Retry(options.retryOptions);
         this.bulkhead = new Bulkhead(options.bulkheadOptions);
-        this.circuitBreaker = new CircuitBreaker(options.circuitBreakerOptions);
+        this.circuitBreaker = new CircuitBreaker(
+            options.circuitBreakerOptions,
+            this.retry.classifier,
+        );
+        this.#inspectResult = options.inspectResult;
+    }
+
+    protected withResultInspection<T>(fn: Operation<T>): Operation<T> {
+        return async options => {
+            const result = await fn(options);
+            const error = ResultInspector.toError(
+                result,
+                this.retry.classifier,
+                this.#inspectResult,
+            );
+            if (error != null) throw error;
+            return result;
+        };
     }
 
     async connect() {
@@ -48,9 +70,12 @@ export class LogicalOperationResilientClient extends ResilientClient {
             () =>
                 this.retry.execute(
                     ({ signal }) => {
-                        return this.bulkhead.execute(fn, {
-                            signal: signal,
-                        });
+                        return this.bulkhead.execute(
+                            this.withResultInspection(fn),
+                            {
+                                signal: signal,
+                            },
+                        );
                     },
                     { cancelSignal: options.cancelSignal },
                 ),
@@ -67,7 +92,7 @@ export class PerAttemptResilientClient extends ResilientClient {
             ({ signal }) => {
                 return this.circuitBreaker.execute(
                     () =>
-                        this.bulkhead.execute(fn, {
+                        this.bulkhead.execute(this.withResultInspection(fn), {
                             signal: signal,
                         }),
                     { signal },

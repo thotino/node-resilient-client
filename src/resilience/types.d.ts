@@ -1,14 +1,8 @@
 import { JitterStatuses } from "./constants";
-export interface ResilienceErrorInterface {
+export interface ErrorClassification {
     readonly isRetryable: boolean;
     readonly isCircuitBreakerFailure: boolean;
-    readonly code: string;
-    readonly message: string;
 }
-export type ErrorClassification = Pick<
-    ResilienceErrorInterface,
-    "isRetryable" | "isCircuitBreakerFailure"
->;
 
 export interface RetryOptions {
     readonly maxAttempts: number;
@@ -35,4 +29,5 @@ export interface ResilienceClientConfig {
     readonly retryOptions: Partial<RetryOptions>;
     readonly circuitBreakerOptions: Partial<CircuitBreakerOptions>;
     readonly bulkheadOptions: Partial<BulkheadOptions>;
+    readonly inspectResult?: (result: unknown) => Error | null;
 }

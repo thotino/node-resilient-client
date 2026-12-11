@@ -3,7 +3,7 @@
  * @see https://oneuptime.com/blog/post/2026-01-06-nodejs-rate-limiting-no-external-services/view
  */
 
-import { InvalidRateLimiterOptionError } from "./errors/InvalidRateLimiterOptionError";
+import { InvalidRateLimiterOptionError } from "./errors/InvalidOptionError";
 
 interface RateLimitResult {
     allowed: boolean;

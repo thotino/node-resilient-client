@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CustomTimeoutError } from "../errors/CustomTimeoutError";
-import { ResilienceError } from "../errors/ResilienceError";
+import { CustomTimeoutError, ResilienceError } from "../errors/ResilienceError";
 import { abortReasonToError, raceWithSignal } from "../signals";
 
 function deferred<T>() {

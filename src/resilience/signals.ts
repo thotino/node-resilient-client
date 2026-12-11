@@ -1,8 +1,8 @@
-import { ResilienceError } from "./errors/ResilienceError";
+import { ErrorClassifier } from "./errors/ErrorClassifier";
+import type { ResilienceError } from "./errors/ResilienceError";
 
 export function abortReasonToError(reason: unknown): ResilienceError {
-    const error = ResilienceError.ensureError(reason);
-    return ResilienceError.from(error, ResilienceError.classifyError(error));
+    return ErrorClassifier.DEFAULT.toResilienceError(reason);
 }
 
 export function raceWithSignal<T>(
