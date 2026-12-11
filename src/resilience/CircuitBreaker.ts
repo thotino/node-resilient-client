@@ -14,6 +14,11 @@ enum CircuitBreakerStates {
     OPEN = "open",
     HALF_OPEN = "half-open",
 }
+enum CallOutcomes {
+    SUCCESS = "success",
+    FAILURE = "failure",
+    NEUTRAL = "neutral",
+}
 const DEFAULT_CIRCUIT_BREAKER_OPTIONS: CircuitBreakerOptions = {
     failureThreshold: 1,
     resetTimeout: 30_000,
@@ -66,9 +71,7 @@ export class CircuitBreaker {
                 this.#lastFailure !== null &&
                 Date.now() - this.#lastFailure > this.#resetTimeout
             ) {
-                this.#state = CircuitBreakerStates.HALF_OPEN;
-                logger.debug("[CircuitBreaker]: OPEN -> HALF_OPEN");
-                this.#halfOpenAttemps = 0;
+                this.#transitionTo(CircuitBreakerStates.HALF_OPEN);
             } else {
                 throw new CircuitBreakerOpenError();
             }
@@ -79,12 +82,13 @@ export class CircuitBreaker {
         ) {
             throw new CircuitBreakerHalfOpenError();
         }
+        const isProbe = this.#state === CircuitBreakerStates.HALF_OPEN;
+        if (isProbe) {
+            this.#halfOpenAttemps++;
+        }
         try {
-            if (this.#state === CircuitBreakerStates.HALF_OPEN) {
-                this.#halfOpenAttemps++;
-            }
             const result = await fn();
-            this.#onSuccess();
+            this.#settle(isProbe, CallOutcomes.SUCCESS);
             return result;
         } catch (err) {
             const error = ResilienceError.ensureError(err);
@@ -93,10 +97,57 @@ export class CircuitBreaker {
                 error,
                 ResilienceError.classifyError(error),
             );
-            if (CircuitBreaker.#isFailure(normalizedError)) {
-                this.#onFailure();
-            }
+            this.#settle(
+                isProbe,
+                CircuitBreaker.#isFailure(normalizedError)
+                    ? CallOutcomes.FAILURE
+                    : CallOutcomes.NEUTRAL,
+            );
             throw normalizedError;
+        }
+    }
+
+    /**
+     * Applies a call outcome to the circuit state. A probe only counts while
+     * the circuit is still half-open; an ordinary call only counts while it
+     * is still closed. Calls that settle in another state are ignored.
+     */
+    #settle(isProbe: boolean, outcome: CallOutcomes) {
+        const expectedState = isProbe
+            ? CircuitBreakerStates.HALF_OPEN
+            : CircuitBreakerStates.CLOSED;
+        if (this.#state !== expectedState) return;
+        switch (outcome) {
+            case CallOutcomes.SUCCESS:
+                this.#onSuccess();
+                break;
+            case CallOutcomes.FAILURE:
+                this.#onFailure();
+                break;
+            case CallOutcomes.NEUTRAL:
+                if (isProbe) {
+                    this.#halfOpenAttemps--;
+                }
+                break;
+        }
+    }
+
+    #transitionTo(next: CircuitBreakerStates) {
+        if (this.#state === next) return;
+        logger.debug(`[CircuitBreaker]: ${this.#state} -> ${next}`);
+        this.#state = next;
+        switch (next) {
+            case CircuitBreakerStates.HALF_OPEN:
+                this.#halfOpenAttemps = 0;
+                this.#successes = 0;
+                break;
+            case CircuitBreakerStates.CLOSED:
+                this.#failures = 0;
+                this.#successes = 0;
+                break;
+            case CircuitBreakerStates.OPEN:
+                this.#successes = 0;
+                break;
         }
     }
 
@@ -104,10 +155,7 @@ export class CircuitBreaker {
         if (this.#state === CircuitBreakerStates.HALF_OPEN) {
             this.#successes++;
             if (this.#successes >= this.#halfOpenRequests) {
-                this.#state = CircuitBreakerStates.CLOSED;
-                logger.debug("[CircuitBreaker]: HALF_OPEN -> CLOSED");
-                this.#failures = 0;
-                this.#successes = 0;
+                this.#transitionTo(CircuitBreakerStates.CLOSED);
             }
         } else {
             this.#failures = 0;
@@ -120,13 +168,11 @@ export class CircuitBreaker {
     #onFailure() {
         this.#failures++;
         this.#lastFailure = Date.now();
-        if (this.#state === CircuitBreakerStates.HALF_OPEN) {
-            this.#state = CircuitBreakerStates.OPEN;
-            logger.debug("[CircuitBreaker]: HALF OPEN -> OPEN");
-            this.#successes = 0;
-        } else if (this.#failures >= this.#failureThreshold) {
-            this.#state = CircuitBreakerStates.OPEN;
-            logger.debug("[CircuitBreaker]: CLOSED -> OPEN");
+        if (
+            this.#state === CircuitBreakerStates.HALF_OPEN ||
+            this.#failures >= this.#failureThreshold
+        ) {
+            this.#transitionTo(CircuitBreakerStates.OPEN);
         }
     }
 

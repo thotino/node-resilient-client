@@ -37,6 +37,40 @@ Le signal de timeout global et celui de la tentative sont combinés. Ainsi chaqu
 ## Circuit breaker
 Décider quelles erreurs déclenchent l'ouverture du disjoncteur.
 Traiter le problème de la concurrence si plusieurs requêtes arrivent au moment où le circuit est ouvvert. J'utilise une coalescence de requêtes mais au niveau du client et non pas au niveau du circuit breaker.
+
+### Cycle de vie des sondes half-open
+
+```text
+                 failures >= failureThreshold
+   ┌────────┐ ─────────────────────────────────▶ ┌────────┐
+   │ CLOSED │                                    │  OPEN  │
+   └────────┘ ◀──────┐                ┌───────── └────────┘
+                     │                │   resetTimeout écoulé
+  halfOpenRequests   │                │   (au prochain appel)
+  sondes réussies    │                ▼
+                  ┌──────────────────────┐
+                  │      HALF_OPEN       │── 1 sonde en panne ──▶ OPEN
+                  │ (halfOpenRequests    │
+                  │  créneaux de sonde)  │◀─ sonde neutre : créneau rendu
+                  └──────────────────────┘
+```
+
+Une **sonde** est un appel lancé alors que le circuit est en `half-open`. Elle occupe un créneau parmi les `halfOpenRequests` disponibles. Les appels en surplus reçoivent `CircuitBreakerHalfOpenError`.
+
+| Issue de la sonde | Critère | Effet |
+| --- | --- | --- |
+| Succès | `fn` résout | compte vers la fermeture ; `CLOSED` après `halfOpenRequests` succès |
+| Panne | `isCircuitBreakerFailure = true` (timeout, 5xx rejouables, erreurs réseau) | retour immédiat en `OPEN` |
+| Neutre | `isCircuitBreakerFailure = false` (404, 400, `TypeError`, annulation, bulkhead plein) | le créneau est rendu, le circuit reste `half-open` |
+
+Règles :
+* Seules les sondes font évoluer l'état `half-open`, et seulement si le circuit est encore `half-open` quand elles se terminent.
+* Un appel ordinaire (lancé en `closed`) ne compte que si le circuit est encore `closed` quand il se termine. Un appel lent qui se termine en `open` ou en `half-open` est ignoré pour l'état du circuit : il ne referme pas le circuit sans vraie sonde, et il ne prolonge pas l'ouverture. Son résultat est toujours renvoyé à l'appelant.
+* Toutes les transitions passent par une méthode unique (`#transitionTo`), qui remet à zéro les compteurs propres à l'état d'arrivée.
+
+Choix de conception : une erreur neutre ne rouvre pas le circuit, car un 404 ne prouve pas que le service distant est en panne. Avant ce choix, une sonde neutre gardait son créneau pour toujours et le circuit restait bloqué en `half-open` jusqu'au redémarrage du processus.
+
+**Risque restant :** une sonde qui ne se termine jamais garde son créneau, ce qui bloque le circuit en `half-open`. C'est le cas d'une callback qui ignore son `AbortSignal`. La parade est que la callback respecte le signal : le timeout de tentative du Retry termine alors la sonde. Une garde (par exemple un numéro de génération combiné à un délai maximal de sonde) pourra être ajoutée plus tard si nécessaire.
 ## Cache
 Décider d'ajouter une politique de stale-while-revalidate. 
 

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CircuitBreaker } from "../CircuitBreaker";
+import { BulkheadRejectedError } from "../errors/BulkheadRejectedError";
 import { CircuitBreakerHalfOpenError } from "../errors/CircuitBreakerHalfOpenError";
 import { CircuitBreakerOpenError } from "../errors/CircuitBreakerOpenError";
 import { ResilienceError } from "../errors/ResilienceError";
@@ -265,4 +266,248 @@ describe("CircuitBreaker", () => {
         ).rejects.toBeInstanceOf(CircuitBreakerOpenError);
         expect(afterFailure).not.toHaveBeenCalled();
     });
+});
+
+describe("half-open probe lifecycle", () => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it.each([
+        ["a plain error (e.g. 404)", () => new Error("not found")],
+        ["a TypeError", () => new TypeError("bad input")],
+        ["a bulkhead rejection", () => new BulkheadRejectedError("test", 1, 0)],
+    ])(
+        "releases the probe slot when the probe fails with %s",
+        async (_label, createError) => {
+            vi.useFakeTimers();
+            vi.setSystemTime(1_000);
+            const circuitBreaker = createCircuitBreaker();
+            await expect(
+                circuitBreaker.execute(async () => {
+                    throw serviceFailure("initial failure");
+                }),
+            ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+            vi.setSystemTime(2_001);
+            await expect(
+                circuitBreaker.execute(async () => {
+                    throw createError();
+                }),
+            ).rejects.toMatchObject({ isCircuitBreakerFailure: false });
+            expect(circuitBreaker.getState()).toEqual({
+                state: "half-open",
+                failures: 1,
+                lastFailure: 1_000,
+            });
+
+            const nextProbe = vi.fn(async () => "recovered");
+            await expect(circuitBreaker.execute(nextProbe)).resolves.toBe(
+                "recovered",
+            );
+            expect(nextProbe).toHaveBeenCalledTimes(1);
+            expect(circuitBreaker.getState()).toEqual({
+                state: "closed",
+                failures: 0,
+                lastFailure: 1_000,
+            });
+        },
+    );
+
+    it("releases exactly one slot per neutral probe", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(20_000);
+        const circuitBreaker = createCircuitBreaker({ halfOpenRequests: 2 });
+        await expect(
+            circuitBreaker.execute(async () => {
+                throw serviceFailure("initial failure");
+            }),
+        ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+        vi.setSystemTime(21_001);
+        let resolveFirstProbe!: (value: string) => void;
+        const firstProbe = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveFirstProbe = resolve;
+                }),
+        );
+        const firstExecution = circuitBreaker.execute(firstProbe);
+
+        const neutralProbe = vi.fn(async () => {
+            throw new Error("not found");
+        });
+        await expect(
+            circuitBreaker.execute(neutralProbe),
+        ).rejects.toMatchObject({ isCircuitBreakerFailure: false });
+
+        let resolveThirdProbe!: (value: string) => void;
+        const thirdProbe = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveThirdProbe = resolve;
+                }),
+        );
+        const thirdExecution = circuitBreaker.execute(thirdProbe);
+        expect(thirdProbe).toHaveBeenCalledTimes(1);
+
+        const extraProbe = vi.fn(async () => "must not run");
+        await expect(circuitBreaker.execute(extraProbe)).rejects.toBeInstanceOf(
+            CircuitBreakerHalfOpenError,
+        );
+        expect(extraProbe).not.toHaveBeenCalled();
+
+        resolveFirstProbe("first");
+        resolveThirdProbe("third");
+        await expect(firstExecution).resolves.toBe("first");
+        await expect(thirdExecution).resolves.toBe("third");
+        expect(circuitBreaker.getState()).toMatchObject({ state: "closed" });
+    });
+
+    it("ignores the success of a call started while closed that settles during half-open", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000);
+        const circuitBreaker = createCircuitBreaker();
+        let resolveStaleCall!: (value: string) => void;
+        const staleCall = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveStaleCall = resolve;
+                }),
+        );
+        const staleExecution = circuitBreaker.execute(staleCall);
+        await expect(
+            circuitBreaker.execute(async () => {
+                throw serviceFailure("initial failure");
+            }),
+        ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+        vi.setSystemTime(2_001);
+        let resolveProbe!: (value: string) => void;
+        const probe = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveProbe = resolve;
+                }),
+        );
+        const probeExecution = circuitBreaker.execute(probe);
+
+        resolveStaleCall("late");
+        await expect(staleExecution).resolves.toBe("late");
+        expect(circuitBreaker.getState()).toEqual({
+            state: "half-open",
+            failures: 1,
+            lastFailure: 1_000,
+        });
+
+        resolveProbe("recovered");
+        await expect(probeExecution).resolves.toBe("recovered");
+        expect(circuitBreaker.getState()).toMatchObject({ state: "closed" });
+    });
+
+    it("ignores the failure of a call started while closed that settles during half-open", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000);
+        const circuitBreaker = createCircuitBreaker();
+        let rejectStaleCall!: (error: Error) => void;
+        const staleCall = vi.fn(
+            () =>
+                new Promise<string>((_resolve, reject) => {
+                    rejectStaleCall = reject;
+                }),
+        );
+        const staleExecution = circuitBreaker.execute(staleCall);
+        await expect(
+            circuitBreaker.execute(async () => {
+                throw serviceFailure("initial failure");
+            }),
+        ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+        vi.setSystemTime(2_001);
+        let resolveProbe!: (value: string) => void;
+        const probe = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveProbe = resolve;
+                }),
+        );
+        const probeExecution = circuitBreaker.execute(probe);
+
+        vi.setSystemTime(2_500);
+        rejectStaleCall(serviceFailure("late failure"));
+        await expect(staleExecution).rejects.toMatchObject({
+            isCircuitBreakerFailure: true,
+        });
+        expect(circuitBreaker.getState()).toEqual({
+            state: "half-open",
+            failures: 1,
+            lastFailure: 1_000,
+        });
+
+        resolveProbe("recovered");
+        await expect(probeExecution).resolves.toBe("recovered");
+        expect(circuitBreaker.getState()).toMatchObject({ state: "closed" });
+    });
+
+    it.each(["succeeds", "fails"])(
+        "keeps the circuit open when a probe %s after another probe reopened it",
+        async outcome => {
+            vi.useFakeTimers();
+            vi.setSystemTime(20_000);
+            const circuitBreaker = createCircuitBreaker({
+                halfOpenRequests: 2,
+            });
+            await expect(
+                circuitBreaker.execute(async () => {
+                    throw serviceFailure("initial failure");
+                }),
+            ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+            vi.setSystemTime(21_001);
+            let rejectFirstProbe!: (error: Error) => void;
+            const firstProbe = vi.fn(
+                () =>
+                    new Promise<string>((_resolve, reject) => {
+                        rejectFirstProbe = reject;
+                    }),
+            );
+            let resolveSecondProbe!: (value: string) => void;
+            let rejectSecondProbe!: (error: Error) => void;
+            const secondProbe = vi.fn(
+                () =>
+                    new Promise<string>((resolve, reject) => {
+                        resolveSecondProbe = resolve;
+                        rejectSecondProbe = reject;
+                    }),
+            );
+            const firstExecution = circuitBreaker.execute(firstProbe);
+            const secondExecution = circuitBreaker
+                .execute(secondProbe)
+                .catch((error: unknown) => error);
+
+            vi.setSystemTime(21_500);
+            rejectFirstProbe(serviceFailure("probe failed"));
+            await expect(firstExecution).rejects.toMatchObject({
+                isCircuitBreakerFailure: true,
+            });
+            expect(circuitBreaker.getState()).toEqual({
+                state: "open",
+                failures: 2,
+                lastFailure: 21_500,
+            });
+
+            vi.setSystemTime(21_600);
+            if (outcome === "succeeds") {
+                resolveSecondProbe("late success");
+            } else {
+                rejectSecondProbe(serviceFailure("late failure"));
+            }
+            await secondExecution;
+            expect(circuitBreaker.getState()).toEqual({
+                state: "open",
+                failures: 2,
+                lastFailure: 21_500,
+            });
+        },
+    );
 });

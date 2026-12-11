@@ -66,6 +66,13 @@ d’échecs configuré, il s’ouvre; après `resetTimeout`, il passe en
 `half-open` et laisse passer un nombre limité de sondes. Un échec de sonde
 rouvre le circuit, tandis que le nombre requis de succès le referme.
 
+Une sonde qui échoue avec une erreur qui n’est pas une panne (404, erreur de
+validation, annulation, bulkhead plein) rend son créneau sans rouvrir le
+circuit. Seules les sondes font évoluer l’état `half-open` : un appel lent
+lancé avant l’ouverture est ignoré. Une sonde qui ne se termine jamais bloque
+le circuit en `half-open` : la callback doit donc respecter l’`AbortSignal`
+qu’elle reçoit.
+
 Valeurs par défaut : seuil d’échec de 1, réinitialisation après 30 000 ms et
 1 requête de sonde en état `half-open`.
 
@@ -200,6 +207,13 @@ The circuit uses the `closed`, `open`, and `half-open` states. After the
 configured number of failures, it opens; after `resetTimeout`, it moves to
 `half-open` and allows a limited number of probes. A failed probe reopens the
 circuit, while the required number of successful probes closes it.
+
+A probe that fails with an error that is not an outage (404, validation
+error, cancellation, full bulkhead) releases its slot without reopening the
+circuit. Only probes change the `half-open` state: a slow call started before
+the circuit opened is ignored. A probe that never settles keeps the circuit
+stuck in `half-open`, so the callback must honor the `AbortSignal` it
+receives.
 
 Defaults: failure threshold of 1, reset after 30,000 ms, and 1 probe request
 in the `half-open` state.
