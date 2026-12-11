@@ -96,14 +96,19 @@ describe("RequestCoalescer", () => {
         expect(firstOperationSignal.aborted).toBe(false);
         expect(laterOperationSignal.aborted).toBe(true);
 
-        const firstValue = { rate: 1.25 };
-        const laterValue = { rate: 2.5 };
-        firstGate.resolve(firstValue);
-        laterGate.resolve(laterValue);
-        const [firstResult, laterResult] = await Promise.all([first, later]);
+        const laterError = await later.catch((error: unknown) => error);
+        expect(laterError).toBeInstanceOf(ResilienceError);
+        expect(laterError).toMatchObject({
+            isRetryable: false,
+            isCircuitBreakerFailure: false,
+            cause: laterOperationSignal.reason,
+        });
 
-        expect(firstResult).toBe(firstValue);
-        expect(laterResult).toBe(laterValue);
+        const firstValue = { rate: 1.25 };
+        firstGate.resolve(firstValue);
+        laterGate.resolve({ rate: 2.5 });
+
+        await expect(first).resolves.toBe(firstValue);
     });
 
     it("propagates cancellation and permits a later operation", async () => {

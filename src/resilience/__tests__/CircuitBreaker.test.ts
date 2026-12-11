@@ -3,6 +3,7 @@ import { CircuitBreaker } from "../CircuitBreaker";
 import { BulkheadRejectedError } from "../errors/BulkheadRejectedError";
 import { CircuitBreakerHalfOpenError } from "../errors/CircuitBreakerHalfOpenError";
 import { CircuitBreakerOpenError } from "../errors/CircuitBreakerOpenError";
+import { CustomTimeoutError } from "../errors/CustomTimeoutError";
 import { ResilienceError } from "../errors/ResilienceError";
 import type { CircuitBreakerOptions } from "../types";
 
@@ -510,4 +511,98 @@ describe("half-open probe lifecycle", () => {
             });
         },
     );
+});
+
+describe("execution bounded by a signal", () => {
+    afterEach(() => {
+        vi.useRealTimers();
+    });
+
+    it("counts an attempt timeout as a failure when the operation ignores its signal", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000);
+        const circuitBreaker = createCircuitBreaker();
+        const attemptController = new AbortController();
+        const deafOperation = vi.fn(() => new Promise<never>(() => {}));
+
+        const execution = circuitBreaker.execute(deafOperation, {
+            signal: attemptController.signal,
+        });
+        attemptController.abort(new CustomTimeoutError());
+
+        await expect(execution).rejects.toBeInstanceOf(CustomTimeoutError);
+        expect(circuitBreaker.getState()).toEqual({
+            state: "open",
+            failures: 1,
+            lastFailure: 1_000,
+        });
+    });
+
+    it("treats a caller cancellation as neutral", async () => {
+        const circuitBreaker = createCircuitBreaker();
+        const cancelController = new AbortController();
+        const deafOperation = vi.fn(() => new Promise<never>(() => {}));
+
+        const execution = circuitBreaker.execute(deafOperation, {
+            signal: cancelController.signal,
+        });
+        cancelController.abort(new Error("caller cancelled"));
+
+        await expect(execution).rejects.toMatchObject({
+            isCircuitBreakerFailure: false,
+        });
+        expect(circuitBreaker.getState()).toEqual({
+            state: "closed",
+            failures: 0,
+            lastFailure: null,
+        });
+    });
+
+    it("frees the half-open probe slot when a deaf probe times out", async () => {
+        vi.useFakeTimers();
+        vi.setSystemTime(1_000);
+        const circuitBreaker = createCircuitBreaker();
+        await expect(
+            circuitBreaker.execute(async () => {
+                throw serviceFailure("initial failure");
+            }),
+        ).rejects.toMatchObject({ isCircuitBreakerFailure: true });
+
+        vi.setSystemTime(2_001);
+        const probeController = new AbortController();
+        let resolveDeafProbe!: (value: string) => void;
+        const deafProbe = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    resolveDeafProbe = resolve;
+                }),
+        );
+        const probeExecution = circuitBreaker.execute(deafProbe, {
+            signal: probeController.signal,
+        });
+        vi.setSystemTime(2_100);
+        probeController.abort(new CustomTimeoutError());
+
+        await expect(probeExecution).rejects.toBeInstanceOf(CustomTimeoutError);
+        expect(circuitBreaker.getState()).toEqual({
+            state: "open",
+            failures: 2,
+            lastFailure: 2_100,
+        });
+
+        resolveDeafProbe("late success");
+        await Promise.resolve();
+        expect(circuitBreaker.getState()).toEqual({
+            state: "open",
+            failures: 2,
+            lastFailure: 2_100,
+        });
+
+        vi.setSystemTime(3_101);
+        const nextProbe = vi.fn(async () => "recovered");
+        await expect(circuitBreaker.execute(nextProbe)).resolves.toBe(
+            "recovered",
+        );
+        expect(circuitBreaker.getState().state).toBe("closed");
+    });
 });

@@ -86,10 +86,10 @@ export class Bulkhead {
             );
         }
         return new Promise<void>((resolve, reject) => {
-            let waiter: Waiter;
+            let waiter: Waiter | null = null;
             const onAbort = () => {
-                if (!this.#removeWaiter(waiter)) return;
-                this.#cleanupWaiter(waiter);
+                if (!this.#removeWaiter(waiter!)) return;
+                this.#cleanupWaiter(waiter!);
                 const reason = signal.reason;
                 const abortError = ResilienceError.from(
                     new Error("Bulkhead acquisition aborted", {
@@ -100,8 +100,8 @@ export class Bulkhead {
                 reject(abortError);
             };
             const timer = setTimeout(() => {
-                if (!this.#removeWaiter(waiter)) return;
-                this.#cleanupWaiter(waiter);
+                if (!this.#removeWaiter(waiter!)) return;
+                this.#cleanupWaiter(waiter!);
                 this.#metrics.timedOut++;
                 reject(
                     new BulkheadTimeoutError(this.#name, this.#waitTimeoutMS),

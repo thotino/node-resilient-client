@@ -132,6 +132,12 @@ concernée pour que celle-ci puisse être annulée. Le client accepte un
 `cancelSignal` fourni par l’appelant; il ne crée pas de deadline globale
 automatique. Le timeout par tentative est distinct de ce signal d’annulation.
 
+Si la callback ignore son signal, le client n’attend pas sa fin : il rejette
+dès l’échéance du timeout de tentative (`CustomTimeoutError`, rejouée) ou dès
+l’annulation par l’appelant. Le travail orphelin continue en arrière-plan :
+son résultat tardif est ignoré, et le permis du bulkhead reste pris jusqu’à sa
+vraie fin, car la ressource distante est encore occupée.
+
 Les erreurs de résilience exposent notamment un code, un message, ainsi que
 les indicateurs `isRetryable` et `isCircuitBreakerFailure`. Les erreurs
 spécifiques comprennent les timeouts, l’ouverture du circuit et le rejet ou
@@ -272,6 +278,12 @@ The callback receives an `AbortSignal` and should pass it to the underlying
 operation for cancellation to work. The client accepts a caller-provided
 `cancelSignal`; it does not create an automatic global deadline. The
 per-attempt timeout is distinct from this cancellation signal.
+
+If the callback ignores its signal, the client does not wait for it to finish:
+it rejects as soon as the per-attempt timeout expires (`CustomTimeoutError`,
+retried) or the caller cancels. The orphaned work keeps running in the
+background: its late result is ignored, and its bulkhead permit stays taken
+until it actually ends, because the remote resource is still busy.
 
 Resilience errors expose a code, a message, and the `isRetryable` and
 `isCircuitBreakerFailure` flags. Dedicated errors cover timeouts, an open

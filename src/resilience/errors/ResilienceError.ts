@@ -48,7 +48,7 @@ export class ResilienceError extends Error implements ResilienceErrorInterface {
         let stringifiedValue = "";
         try {
             stringifiedValue = JSON.stringify(value);
-        } catch (_) {}
+        } catch (_) {} // eslint-disable-line
         const error = new Error(stringifiedValue);
         return error;
     }

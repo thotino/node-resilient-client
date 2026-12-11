@@ -44,15 +44,17 @@ export class LogicalOperationResilientClient extends ResilientClient {
         fn: (options: { signal: AbortSignal }) => Promise<T>,
         options: { cancelSignal: AbortSignal },
     ) {
-        return this.circuitBreaker.execute(() =>
-            this.retry.execute(
-                ({ signal }) => {
-                    return this.bulkhead.execute(fn, {
-                        signal: signal,
-                    });
-                },
-                { cancelSignal: options.cancelSignal },
-            ),
+        return this.circuitBreaker.execute(
+            () =>
+                this.retry.execute(
+                    ({ signal }) => {
+                        return this.bulkhead.execute(fn, {
+                            signal: signal,
+                        });
+                    },
+                    { cancelSignal: options.cancelSignal },
+                ),
+            { signal: options.cancelSignal },
         );
     }
 }
@@ -63,10 +65,12 @@ export class PerAttemptResilientClient extends ResilientClient {
     ) {
         return this.retry.execute(
             ({ signal }) => {
-                return this.circuitBreaker.execute(() =>
-                    this.bulkhead.execute(fn, {
-                        signal: signal,
-                    }),
+                return this.circuitBreaker.execute(
+                    () =>
+                        this.bulkhead.execute(fn, {
+                            signal: signal,
+                        }),
+                    { signal },
                 );
             },
             { cancelSignal: options.cancelSignal },

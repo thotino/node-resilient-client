@@ -9,6 +9,7 @@ import { setTimeout as setTimeoutPromise } from "node:timers/promises";
 import type { ResilienceErrorInterface, RetryOptions } from "./types";
 import { ResilienceError } from "./errors/ResilienceError";
 import { JitterStatuses } from "./constants";
+import { raceWithSignal } from "./signals";
 const RETRYABLE_ERRORS = new Set([
     "ETIMEDOUT",
     "ECONNRESET",
@@ -107,6 +108,7 @@ export class Retry {
             baseDelay * Math.pow(this.#factor, attempt - 1),
             this.#maxDelay,
         );
+        const upperBound = Math.max(baseDelay, prevDelay * 3);
         switch (this.#jitter) {
             case JitterStatuses.NONE:
                 return delay;
@@ -115,7 +117,6 @@ export class Retry {
             case JitterStatuses.EQUAL:
                 return delay / 2 + (Math.random() * delay) / 2;
             case JitterStatuses.DECORRELATE:
-                const upperBound = Math.max(baseDelay, prevDelay * 3);
                 return Math.min(
                     this.#maxDelay,
                     baseDelay + Math.random() * (upperBound - baseDelay),
@@ -161,12 +162,14 @@ export class Retry {
                 this.#metrics.totalAttempts++;
                 const t0 = performance.now();
                 try {
-                    return await fn({
-                        signal: AbortSignal.any([
-                            controller.signal,
-                            options.cancelSignal,
-                        ]),
-                    });
+                    const attemptSignal = AbortSignal.any([
+                        controller.signal,
+                        options.cancelSignal,
+                    ]);
+                    return await raceWithSignal(
+                        fn({ signal: attemptSignal }),
+                        attemptSignal,
+                    );
                 } finally {
                     clearTimeout(timer);
                     this.#metrics.totalAttemptsDurationMs +=

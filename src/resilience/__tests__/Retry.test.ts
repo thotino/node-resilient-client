@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InvalidRetryOptionError } from "../errors/InvalidRetryOptionError";
 import { GlobalTimeoutError } from "../errors/GlobalTimeoutError";
+import { CustomTimeoutError } from "../errors/CustomTimeoutError";
 import { ResilienceError } from "../errors/ResilienceError";
 import { JitterStatuses } from "../constants";
 import type { RetryOptions } from "../types";
@@ -575,5 +576,84 @@ describe("Retry", () => {
 
         await expect(execution).resolves.toBe("ok");
         expect(operation).toHaveBeenCalledTimes(2);
+    });
+
+    it("times out and retries an operation that ignores its signal", async () => {
+        vi.useFakeTimers();
+        const retry = createRetry({ timeout: 100 });
+        const deafOperation = vi.fn(
+            () =>
+                new Promise<string>(resolve => {
+                    setTimeout(() => resolve("too late"), 500);
+                }),
+        );
+
+        const execution = retry.execute(deafOperation, {
+            cancelSignal: new AbortController().signal,
+        });
+        const rejection = execution.catch((error: unknown) => error);
+
+        await vi.advanceTimersByTimeAsync(100);
+        expect(deafOperation).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(deafOperation).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(202);
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(CustomTimeoutError);
+        expect(error).toMatchObject({
+            code: "ERR_ATTEMPT_TIMEOUT",
+            isRetryable: true,
+            isCircuitBreakerFailure: true,
+        });
+        expect(deafOperation).toHaveBeenCalledTimes(3);
+    });
+
+    it("retries a timed out operation that rejects with its own abort error", async () => {
+        vi.useFakeTimers();
+        const retry = createRetry({ timeout: 100 });
+        const customAbortOperation = vi.fn(
+            ({ signal }: { signal: AbortSignal }) =>
+                new Promise<never>((_resolve, reject) => {
+                    signal.addEventListener(
+                        "abort",
+                        () => reject(new Error("canceled")),
+                        { once: true },
+                    );
+                }),
+        );
+
+        const execution = retry.execute(customAbortOperation, {
+            cancelSignal: new AbortController().signal,
+        });
+        const rejection = execution.catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(303);
+
+        expect(await rejection).toBeInstanceOf(CustomTimeoutError);
+        expect(customAbortOperation).toHaveBeenCalledTimes(3);
+    });
+
+    it("returns at cancellation even if the operation ignores its signal", async () => {
+        vi.useFakeTimers();
+        const retry = createRetry({ timeout: 1_000 });
+        const cancelController = new AbortController();
+        const cancelReason = new Error("caller cancelled");
+        const deafOperation = vi.fn(() => new Promise<never>(() => {}));
+
+        const execution = retry.execute(deafOperation, {
+            cancelSignal: cancelController.signal,
+        });
+        const rejection = execution.catch((error: unknown) => error);
+        await vi.advanceTimersByTimeAsync(10);
+        cancelController.abort(cancelReason);
+
+        const error = await rejection;
+        expect(error).toBeInstanceOf(ResilienceError);
+        expect(error).toMatchObject({
+            isRetryable: false,
+            cause: cancelReason,
+        });
+        expect(deafOperation).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
     });
 });

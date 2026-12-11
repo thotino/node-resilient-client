@@ -70,12 +70,26 @@ Règles :
 
 Choix de conception : une erreur neutre ne rouvre pas le circuit, car un 404 ne prouve pas que le service distant est en panne. Avant ce choix, une sonde neutre gardait son créneau pour toujours et le circuit restait bloqué en `half-open` jusqu'au redémarrage du processus.
 
-**Risque restant :** une sonde qui ne se termine jamais garde son créneau, ce qui bloque le circuit en `half-open`. C'est le cas d'une callback qui ignore son `AbortSignal`. La parade est que la callback respecte le signal : le timeout de tentative du Retry termine alors la sonde. Une garde (par exemple un numéro de génération combiné à un délai maximal de sonde) pourra être ajoutée plus tard si nécessaire.
+**Sonde qui ignore son signal :** le circuit reçoit le signal de l'appel (`execute(fn, { signal })`) et fait une course entre la callback et ce signal. Une sonde sourde se termine donc à l'échéance du timeout de tentative : `CustomTimeoutError` compte comme panne et libère le créneau. Son résultat tardif est ignoré. **Risque restant :** un appel direct à `CircuitBreaker.execute` sans signal reste coopératif, et une sonde qui ne se termine jamais y garde son créneau.
 ## Cache
 Décider d'ajouter une politique de stale-while-revalidate. 
 
 ## Bulkhead
 * Le délai d'un essai/d'une tentative par le Retry inclut l'attente du permis par le bulkhead. Le timeout de tentative couvre l'acquisition du permis. C'est la raison pour laquelle jepropage le signal combiné (tentative + global) au bulkhead.
+
+## Callback qui ignore son signal
+Le timeout ne doit pas dépendre de la bonne volonté de la callback. Le Retry et le circuit breaker font une course (`raceWithSignal`, dans `signals.ts`) entre la callback et son signal : à l'échéance, ils rejettent avec `signal.reason`, quelle que soit l'erreur que la callback produira ensuite.
+
+```
+t=0                 timeout
+│ Retry ── race ────┤ rejette avec CustomTimeoutError → backoff → tentative 2
+│ Bulkhead permis ══╪════════════════╡ relâché à la vraie fin de fn
+│ fn (sourde) ──────┼────────────────┘ résultat ignoré, rejet absorbé
+```
+
+Choix de conception : le bulkhead ne fait pas de course. Le permis reste pris jusqu'à la vraie fin de la callback, car le travail orphelin occupe toujours la ressource distante. La capacité baisse temporairement, mais le bulkhead ne laisse pas passer plus d'appels simultanés que configuré.
+
+Effet de bord : une callback qui écoute le signal mais rejette avec sa propre erreur (`AbortError`, `CanceledError`…) est elle aussi requalifiée avec `signal.reason`. Un timeout de tentative est alors rejoué, quel que soit le client HTTP utilisé.
 
 ## Comment composer les patterns?
 * **LogicalOperationResilientClient (circuit breaker autour du retry)**

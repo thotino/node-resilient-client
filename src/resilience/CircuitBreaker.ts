@@ -7,6 +7,7 @@ import { CircuitBreakerOpenError } from "./errors/CircuitBreakerOpenError";
 import { InvalidCircuitBreakerOptionError } from "./errors/InvalidCircuitBreakerOptionError";
 import { ResilienceError } from "./errors/ResilienceError";
 import { logger } from "./logger";
+import { raceWithSignal } from "./signals";
 import type { CircuitBreakerOptions, ResilienceErrorInterface } from "./types";
 
 enum CircuitBreakerStates {
@@ -65,7 +66,10 @@ export class CircuitBreaker {
         }
     }
 
-    async execute<T>(fn: () => Promise<T>) {
+    async execute<T>(
+        fn: () => Promise<T>,
+        options: { signal?: AbortSignal } = {},
+    ) {
         if (this.#state === CircuitBreakerStates.OPEN) {
             if (
                 this.#lastFailure !== null &&
@@ -87,7 +91,9 @@ export class CircuitBreaker {
             this.#halfOpenAttemps++;
         }
         try {
-            const result = await fn();
+            const result = await (options.signal == null
+                ? fn()
+                : raceWithSignal(fn(), options.signal));
             this.#settle(isProbe, CallOutcomes.SUCCESS);
             return result;
         } catch (err) {
