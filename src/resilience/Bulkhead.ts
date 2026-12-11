@@ -47,7 +47,7 @@ export class Bulkhead {
     };
     #metricsInterval: NodeJS.Timeout | null = null;
     constructor(config: Partial<BulkheadOptions>) {
-        const resolvedOptions = { ...DEFAULT_BULKHEAD_OPTIONS, config };
+        const resolvedOptions = { ...DEFAULT_BULKHEAD_OPTIONS, ...config };
         this.#name = resolvedOptions.name;
         if (
             !Number.isInteger(resolvedOptions.maxConcurrent) ||
